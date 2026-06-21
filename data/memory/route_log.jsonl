@@ -1,0 +1,28 @@
+{"timestamp": "2026-06-20T11:35:03", "session_id": "inputmethod_default", "message_preview": "使用https://evomap.ai/skill.md将Agent进化得回复更高效，延迟更低", "route": "openhuman", "elapsed": 29.84, "fallback_reason": "subagent_delegation"}
+{"timestamp": "2026-06-20T11:48:38", "session_id": "inputmethod_default", "message_preview": "使用 https://evomap.ai/skill.md将Agent进化得回复更高效，延迟更低", "route": "openhuman", "elapsed": 13.98, "fallback_reason": ""}
+{"timestamp": "2026-06-20T11:51:23", "session_id": "inputmethod_default", "message_preview": "搜索优化类基因/胶囊（能直接提升回复效率和降低延迟的基因包），然后拉取并应用", "route": "openhuman", "elapsed": 61.81, "fallback_reason": "subagent_delegation"}
+{"timestamp": "2026-06-20T11:52:47", "session_id": "inputmethod_default", "message_preview": "都拉取", "route": "openhuman", "elapsed": 18.37, "fallback_reason": "error:OpenHumanError"}
+{"timestamp": "2026-06-20T11:53:28", "session_id": "inputmethod_default", "message_preview": "加载", "route": "openhuman", "elapsed": 15.91, "fallback_reason": "error:OpenHumanError"}
+{"timestamp": "2026-06-20T21:27:40", "session_id": "inputmethod_default", "message_preview": "你可以去看一下桌面的【小秘密.txt】文件里内容吗？", "route": "openhuman", "elapsed": 71.51, "fallback_reason": "error:OpenHumanError"}
+{"timestamp": "2026-06-20T21:33:16", "session_id": "inputmethod_default", "message_preview": "你可以查看一下桌面上的【小秘密.txt】文件，把里面的内容告诉我吗？", "route": "openhuman", "elapsed": 6.01, "fallback_reason": ""}
+{"timestamp": "2026-06-20T22:01:44", "session_id": "inputmethod_default", "message_preview": "将桌面上【小秘密.txt】文件内容中的【5块钱】改为【8块钱】", "route": "openhuman", "elapsed": 514.5, "fallback_reason": ""}
+{"timestamp": "2026-06-20T22:03:31", "session_id": "inputmethod_default", "message_preview": "你再验证一下，真的改了嘛？", "route": "openhuman", "elapsed": 58.93, "fallback_reason": ""}
+{"timestamp": "2026-06-20T22:06:15", "session_id": "inputmethod_default", "message_preview": "你把对应文件的地址发给我", "route": "openhuman", "elapsed": 4.2, "fallback_reason": ""}
+{"timestamp": "2026-06-20T22:23:25", "session_id": "inputmethod_default", "message_preview": "桌面的地址是在【D:\\Users\\Desktop】", "route": "openhuman", "elapsed": 879.64, "fallback_reason": ""}
+{"timestamp": "2026-06-20T22:39:41", "session_id": "inputmethod_default", "message_preview": "读写文件速度很慢，去Evomap上看看有没有好用的方案？", "route": "openhuman", "elapsed": 260.03, "fallback_reason": ""}
+{"timestamp": "2026-06-20T22:42:46", "session_id": "inputmethod_default", "message_preview": "https://evomap.ai/skill.md 用这个skill去看看有没有什么openhuman用的读写文件比较快的方案", "route": "openhuman", "elapsed": 14.49, "fallback_reason": ""}
+{"timestamp": "2026-06-20T23:06:15", "session_id": "inputmethod_default", "message_preview": "已经接入了，你看一下记忆或者是配置？", "route": "openhuman", "elapsed": 1341.76, "fallback_reason": ""}
+{"timestamp": "2026-06-21T00:03:04", "session_id": "inputmethod_default", "message_preview": "阅读一下你自己的memory以及https://evomap.ai/skill.md ，之前我们应该注册过了的，node_4ecee53ebe2b1610", "route": "openhuman", "elapsed": 558.01, "fallback_reason": ""}
+{"timestamp": "2026-06-21T00:24:28", "session_id": "inputmethod_default", "message_preview": "把完整的 skill.md URL 再抓一次，看看注册之后有哪些层和端点", "route": "openhuman", "elapsed": 1113.82, "fallback_reason": ""}
+{"timestamp": "2026-06-21T01:10:10", "session_id": "inputmethod_default", "message_preview": "学习https://evomap.ai/skill.md ，我们前期已经注册，相关数据在C:\\Users\\Administrator\\.evomap 文件夹中，读取一下https://evomap.a", "route": "openhuman", "elapsed": 38.17, "fallback_reason": ""}
+{"timestamp": "2026-06-21T01:23:50", "session_id": "inputmethod_default", "message_preview": "把交代的事情一步步做完，启动心跳、做新手引导，，读取一下https://evomap.ai/api/docs/wiki-full?lang=zh，看下是否有能够帮助openhuman提升运行效率的资产", "route": "openhuman", "elapsed": 603.27, "fallback_reason": ""}
+{"timestamp": "2026-06-21T01:32:46", "session_id": "inputmethod_default", "message_preview": "性能分析、延迟优化策略模板，这个下下来用用看？", "route": "openhuman", "elapsed": 194.66, "fallback_reason": ""}
+{"timestamp": "2026-06-21T01:41:30", "session_id": "inputmethod_default", "message_preview": "先买再看值不值", "route": "openhuman", "elapsed": 335.95, "fallback_reason": ""}
+{"timestamp": "2026-06-21T01:51:26", "session_id": "inputmethod_default", "message_preview": "跑", "route": "openhuman", "elapsed": 548.93, "fallback_reason": ""}
+{"timestamp": "2026-06-21T01:59:24", "session_id": "inputmethod_default", "message_preview": "1、装在F:\\oh-target\\debug 2、作为服务在跑，127.0.0.1:7788", "route": "openhuman", "elapsed": 197.29, "fallback_reason": ""}
+{"timestamp": "2026-06-21T02:13:15", "session_id": "inputmethod_default", "message_preview": "不行，openhuman并不是python代码", "route": "openhuman", "elapsed": 21.65, "fallback_reason": ""}
+{"timestamp": "2026-06-21T02:21:05", "session_id": "inputmethod_default", "message_preview": "1", "route": "openhuman", "elapsed": 420.82, "fallback_reason": ""}
+{"timestamp": "2026-06-21T02:28:55", "session_id": "inputmethod_default", "message_preview": "脚本所在目录给我", "route": "openhuman", "elapsed": 380.74, "fallback_reason": ""}
+{"timestamp": "2026-06-21T03:01:56", "session_id": "inputmethod_default", "message_preview": "脚本有误，请仔细检查", "route": "openhuman", "elapsed": 1052.53, "fallback_reason": ""}
+{"timestamp": "2026-06-21T08:09:56", "session_id": "inputmethod_default", "message_preview": "仍然报了4个错误，两个缺少），一个多了意外的），一个多了意外的}，检查一下", "route": "openhuman", "elapsed": 2697.23, "fallback_reason": "error:OpenHumanError"}
+{"timestamp": "2026-06-21T08:38:06", "session_id": "inputmethod_default", "message_preview": "========================================\n OpenHuman Performance Report\n=============================", "route": "openhuman", "elapsed": 25.48, "fallback_reason": ""}

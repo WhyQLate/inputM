@@ -1,0 +1,49 @@
+{
+  "openhuman_keywords": [
+    "http://",
+    "https://",
+    "执行",
+    "运行",
+    "命令",
+    "终端",
+    "shell",
+    "cmd",
+    "execute",
+    "run command",
+    "terminal",
+    "evomap",
+    "注册节点",
+    "register node",
+    "claim",
+    "认领",
+    "节点注册",
+    "node register",
+    "node claim",
+    "读取文件",
+    "写入文件",
+    "read file",
+    "write file",
+    "打开文件",
+    "open file",
+    "保存文件",
+    "save file",
+    "调用 api",
+    "call api",
+    "发送请求",
+    "send request",
+    "http request"
+  ],
+  "llm_keywords": [
+    "一个多了意外的"
+  ],
+  "bad_keywords": [
+    "一个多了意外的"
+  ],
+  "stats": {
+    "total_routes": 28,
+    "misroutes": 6,
+    "success_routes": 22,
+    "keywords_removed": 0,
+    "evolved_at": "2026-06-21T08:47:29"
+  }
+}

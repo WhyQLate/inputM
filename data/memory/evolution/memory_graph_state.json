@@ -1,0 +1,47 @@
+{
+  "last_action": {
+    "action_id": "act_1781923068757_d6125798",
+    "signal_key": "evolution_stagnation_detected",
+    "signals": [
+      "evolution_stagnation_detected"
+    ],
+    "mutation_id": "mut_1781923068751",
+    "mutation_category": "innovate",
+    "mutation_risk_level": "medium",
+    "personality_key": "rigor=0.7|creativity=0.3|verbosity=0.3|risk_tolerance=0.4|obedience=0.9",
+    "personality_state": {
+      "type": "PersonalityState",
+      "rigor": 0.7,
+      "creativity": 0.35,
+      "verbosity": 0.25,
+      "risk_tolerance": 0.4,
+      "obedience": 0.85
+    },
+    "gene_id": "gene_gep_innovate_from_opportunity",
+    "gene_category": "innovate",
+    "hypothesis_id": "hyp_1781923068753_d80b9ef9",
+    "capsules_used": [],
+    "had_error": false,
+    "created_at": "2026-06-20T02:37:48.756Z",
+    "outcome_recorded": false,
+    "baseline_observed": {
+      "agent": "main",
+      "session_scope": null,
+      "drift_enabled": false,
+      "review_mode": false,
+      "dry_run": false,
+      "system_health": "Uptime: 22.9h | Node: v22.18.0 | Agent RSS: 104.3MB | Disk: 81% (19.3G free) | Node Processes: 1 | Integrations: Nominal",
+      "mood": "Mood: Unknown",
+      "scan_ms": 210,
+      "memory_size_bytes": 0,
+      "recent_error_count": 0,
+      "node": "v22.18.0",
+      "platform": "win32",
+      "cwd": "F:\\untitled\\evomap\\evolver",
+      "evidence": {
+        "recent_session_tail": "[NO SESSION LOGS FOUND]",
+        "today_log_tail": "[MISSING] f:\\untitled\\evomap\\.trae\\inputM\\data\\memory\\2026-06-20.md"
+      }
+    }
+  }
+}

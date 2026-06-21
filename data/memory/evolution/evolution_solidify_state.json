@@ -1,0 +1,86 @@
+{
+  "last_run": {
+    "run_id": "run_1781923068837",
+    "created_at": "2026-06-20T02:37:49.156Z",
+    "parent_event_id": null,
+    "selected_gene_id": "gene_gep_innovate_from_opportunity",
+    "selected_capsule_id": null,
+    "selector": {
+      "selected": "gene_gep_innovate_from_opportunity",
+      "reason": [
+        "signals match gene.signals_match",
+        "signals: evolution_stagnation_detected",
+        "drift_intensity: 0.302",
+        "selection_path: score_ranked"
+      ],
+      "alternatives": [
+        "gene_publish_feishu_doc",
+        "gene_github_webhook_listener"
+      ],
+      "selectionPath": "score_ranked",
+      "memoryUsed": false
+    },
+    "signals": [
+      "evolution_stagnation_detected"
+    ],
+    "mutation": {
+      "type": "Mutation",
+      "id": "mut_1781923068751",
+      "category": "innovate",
+      "trigger_signals": [
+        "evolution_stagnation_detected"
+      ],
+      "target": "gene:gene_gep_innovate_from_opportunity",
+      "expected_effect": "explore new strategy combinations to escape local optimum",
+      "risk_level": "medium"
+    },
+    "mutation_id": "mut_1781923068751",
+    "personality_state": {
+      "type": "PersonalityState",
+      "rigor": 0.7,
+      "creativity": 0.35,
+      "verbosity": 0.25,
+      "risk_tolerance": 0.4,
+      "obedience": 0.85
+    },
+    "personality_key": "rigor=0.7|creativity=0.3|verbosity=0.3|risk_tolerance=0.4|obedience=0.9",
+    "personality_known": false,
+    "personality_mutations": [],
+    "drift": false,
+    "selected_by": "selector",
+    "source_type": "generated",
+    "reused_asset_id": null,
+    "reused_source_node": null,
+    "reused_chain_id": null,
+    "baseline_untracked": [],
+    "baseline_git_head": "10212dcfa2ad82bfbb50fd5a136f76a2256eb490",
+    "blast_radius_estimate": {
+      "files": 25,
+      "lines": 2000
+    },
+    "strategy_policy": {
+      "name": "balanced",
+      "label": "Balanced",
+      "description": "Normal operation. Steady growth with stability.",
+      "forceInnovate": false,
+      "cautiousExecution": false,
+      "highRiskGene": false,
+      "repairStreak": 0,
+      "failureStreak": 0,
+      "blastRadiusMaxFiles": 25,
+      "directives": [
+        "Base strategy: Balanced (Normal operation. Steady growth with stability.)",
+        "Target max files for this cycle: 25."
+      ]
+    },
+    "active_task_id": null,
+    "active_task_title": null,
+    "worker_assignment_id": null,
+    "worker_pending": false,
+    "commitment_deadline": null,
+    "applied_lessons": [],
+    "hub_lessons": [],
+    "cycleId": "0001",
+    "initial_user_prompt": null
+  }
+}
