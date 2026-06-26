@@ -10,7 +10,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+from collections import OrderedDict
 
 from ..adapters.evolver_adapter import EvolverAdapter
 from .consumer import EvolutionConsumer
@@ -40,7 +42,8 @@ class EvolutionManager:
         self._poll_interval = poll_interval
         self._poll_task: asyncio.Task | None = None
         self._running = False
-        self._last_processed_genes: set[str] = set()  # 去重：已处理的 gene hash
+        # 用 OrderedDict 做去重 + FIFO 截断，避免 set 无序导致截断时随机丢弃
+        self._last_processed_genes: OrderedDict[str, None] = OrderedDict()
 
     async def start(self) -> bool:
         """启动进化管理器。
@@ -127,7 +130,7 @@ class EvolutionManager:
             gene_hash = _hash_gene(gene)
             if gene_hash not in self._last_processed_genes:
                 new_genes.append(gene)
-                self._last_processed_genes.add(gene_hash)
+                self._last_processed_genes[gene_hash] = None
 
         if new_genes:
             logger.info("发现 %d 个新进化基因", len(new_genes))
@@ -136,14 +139,22 @@ class EvolutionManager:
             except Exception as e:
                 logger.error("消费进化产物失败: %s", e)
 
-        # 限制内存中已处理集合大小
+        # 限制内存中已处理集合大小：OrderedDict 保持插入顺序，
+        # 截断时丢弃最旧的一半（FIFO），而非 set 的随机丢弃
         if len(self._last_processed_genes) > 10000:
-            self._last_processed_genes = set(
-                list(self._last_processed_genes)[-5000:]
-            )
+            keep = OrderedDict(list(self._last_processed_genes.items())[-5000:])
+            self._last_processed_genes = keep
 
 
 def _hash_gene(gene: dict) -> str:
-    """生成 gene 的简单哈希用于去重。"""
-    raw = str(gene.get("id", "")) + str(gene.get("type", "")) + str(gene.get("content", ""))[:200]
-    return str(hash(raw))
+    """生成 gene 的稳定哈希用于跨进程去重。
+
+    使用 sha256 而非内建 hash()，避免 PYTHONHASHSEED 随机化导致
+    重启后去重失效、基因被重复消费、prompt 无限膨胀。
+    """
+    raw = (
+        str(gene.get("id", ""))
+        + str(gene.get("type", ""))
+        + str(gene.get("content", ""))[:200]
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()

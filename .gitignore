@@ -1,26 +1,38 @@
-# Python build artifacts
+# === 数据目录 ===
+data/
+*.db
+*.sqlite
+
+# === Python ===
 __pycache__/
 *.py[cod]
-*$py.class
-*.so
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
 
-# Rust build artifacts
-target/
-**/target/
+# === Rust / OpenHuman ===
+openhuman/target/
+openhuman/**/target/
 
-# Node
-node_modules/
+# === Node.js / Evolver ===
+evolver/node_modules/
+*.log
 
-# OS files
-.DS_Store
-Thumbs.db
-desktop.ini
-
-# IDE
+# === IDE ===
 .vscode/
 .idea/
 *.swp
 *.swo
 
-# Logs
-*.log
+# === 环境变量（敏感信息） ===
+.env
+.env.local
+.env.*.local
+config/inputmethod.env
+
+# === OS ===
+.DS_Store
+Thumbs.db

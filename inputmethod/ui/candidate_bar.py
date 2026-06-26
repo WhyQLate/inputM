@@ -120,6 +120,7 @@ class _CandidateItem(QFrame):
     """
 
     accepted = pyqtSignal(int, str)  # 候选项索引, 最终文本（可能是编辑后的）
+    dispatched = pyqtSignal(int, str)  # 候选项索引, 文本（操作项点击 → 派发到后台处理）
     resubmitted = pyqtSignal(int, str)  # 候选项索引, 编辑后文本（作为意见重新提交）
     editing_started = pyqtSignal(int)  # 候选项索引，通知父组件关闭其他编辑
 
@@ -139,6 +140,7 @@ class _CandidateItem(QFrame):
         self._index = index
         self._candidate = candidate
         self._editing = False
+        self._dispatch_mode = candidate.is_op  # 操作项默认派发模式
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(8, 2, 8, 2)
@@ -176,14 +178,30 @@ class _CandidateItem(QFrame):
         self._edit_box.installEventFilter(self)  # 捕获 Esc 键
         layout.addWidget(self._edit_box, 1)
 
-        # ✓ 采纳按钮
-        self._check_label = QLabel("✓")
+        # ✓/→ 采纳/派发按钮（操作项显示 →，普通项显示 ✓）
+        btn_text = "→" if candidate.is_op else "✓"
+        self._check_label = QLabel(btn_text)
         self._check_label.setObjectName("CandidateCheck")
         self._check_label.setFixedWidth(22)
         self._check_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._check_label.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._check_label.setToolTip("点击采纳")
+        self._check_label.setToolTip("点击派发到 Agent" if candidate.is_op else "点击采纳")
         layout.addWidget(self._check_label)
+
+    def set_dispatch_mode(self, enabled: bool) -> None:
+        """动态切换按钮：✓ 采纳 ↔ → 派发。
+
+        当 OpenHuman 被唤起处理时，人格补正行的 ✓ 切换为 →，
+        让用户可以选择派发到后台而非等待。
+        """
+        if enabled:
+            self._check_label.setText("→")
+            self._check_label.setToolTip("点击派发到后台处理")
+            self._dispatch_mode = True
+        else:
+            self._check_label.setText("✓")
+            self._check_label.setToolTip("点击采纳")
+            self._dispatch_mode = False
 
     def update_text(self, text: str) -> None:
         """更新候选项的文本内容（用于流式打字机效果）。"""
@@ -262,11 +280,11 @@ class _CandidateItem(QFrame):
         event.accept()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt 命名约定
-        """单击文本区域进入编辑模式；点击 ✓ 按钮采纳当前内容。"""
+        """单击文本区域进入编辑模式；点击 ✓/→ 按钮采纳或派发。"""
         if event.button() == Qt.MouseButton.LeftButton:
             child = self.childAt(event.position().toPoint())
             if child is self._check_label:
-                # 点击 ✓：采纳当前内容
+                # 点击 ✓/→：采纳或派发当前内容
                 if self._editing:
                     text = self._edit_box.text().strip()
                     self._stop_editing()
@@ -280,7 +298,11 @@ class _CandidateItem(QFrame):
                 else:
                     text = self._text_label.text()
                 if text:
-                    self.accepted.emit(self._index, text)
+                    # 派发模式（→）派发到后台处理；普通模式（✓）采纳
+                    if self._dispatch_mode:
+                        self.dispatched.emit(self._index, text)
+                    else:
+                        self.accepted.emit(self._index, text)
                 return
             else:
                 # 单击文本区域：进入编辑模式
@@ -311,6 +333,7 @@ class CandidateBar(QWidget):
     selected = pyqtSignal(str, str)
     cancelled = pyqtSignal()
     resubmitted = pyqtSignal(str)  # 编辑后文本（作为意见重新提交）
+    dispatched = pyqtSignal(str, str)  # 操作项文本, 标签（点击 → 派发到后台处理）
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -402,6 +425,7 @@ class CandidateBar(QWidget):
 
         item = _CandidateItem(index, candidate, self._root)
         item.accepted.connect(self._on_item_accepted)
+        item.dispatched.connect(self._on_item_dispatched)
         item.resubmitted.connect(self._on_item_resubmitted)
         item.editing_started.connect(self._on_item_editing_started)
         self._list_layout.addWidget(item)
@@ -439,6 +463,14 @@ class CandidateBar(QWidget):
         new_x, new_y = self._adjust_position_to_screen(self.x(), self.y())
         self.move(new_x, new_y)
 
+    def set_last_item_dispatch_mode(self, enabled: bool) -> None:
+        """切换最后一个候选项（人格补正）的按钮：✓ 采纳 ↔ → 派发。
+
+        当 OpenHuman 被唤起处理时调用，让用户可以选择派发到后台。
+        """
+        if self._items:
+            self._items[-1].set_dispatch_mode(enabled)
+
     def clear_except_first(self) -> None:
         """清除除第一个候选项外的所有候选项。
 
@@ -471,6 +503,7 @@ class CandidateBar(QWidget):
         for i, candidate in enumerate(self._candidates):
             item = _CandidateItem(i, candidate, self._root)
             item.accepted.connect(self._on_item_accepted)
+            item.dispatched.connect(self._on_item_dispatched)
             item.resubmitted.connect(self._on_item_resubmitted)
             item.editing_started.connect(self._on_item_editing_started)
             self._list_layout.addWidget(item)
@@ -492,6 +525,20 @@ class CandidateBar(QWidget):
         self._close()
         if candidate is not None:
             self.selected.emit(text, candidate.label)
+
+    def _on_item_dispatched(self, index: int, text: str) -> None:
+        """操作项被派发（点击 →）时发出 dispatched 信号并关闭候选栏。
+
+        与 _on_item_accepted 不同：操作项不直接注入文本，而是派发到
+       后台 Agent 处理，处理结果通过桌宠头顶的处理项叠加层展示。
+        """
+        self._editing_item = None
+        candidate = None
+        if 0 <= index < len(self._candidates):
+            candidate = self._candidates[index]
+        self._close()
+        if candidate is not None:
+            self.dispatched.emit(text, candidate.label)
 
     def _on_item_resubmitted(self, index: int, text: str) -> None:
         """候选项编辑后按 Enter：将编辑文本作为意见重新提交。

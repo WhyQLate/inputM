@@ -14,6 +14,10 @@
     用户行为 → 信号记录 → Evolver 分析 → 产生 Gene
     → EvolutionConsumer 消费 → 通过 RPC 应用到 OpenHuman
     → OpenHuman 行为改变 → 用户行为（闭环）
+
+隐私模式：
+    当 InputMethodConfig.privacy_mode 为 True 时，所有 log_* 调用直接返回，
+    不写入信号文件。用于"临时对话"场景下保护用户隐私。
 """
 from __future__ import annotations
 
@@ -26,6 +30,26 @@ logger = logging.getLogger(__name__)
 
 # 信号文件路径
 _SIGNALS_FILE = Path("data/memory/user_signals.jsonl")
+
+# 进程内隐私模式开关（由 UI 切换，覆盖 InputMethodConfig 的设置）
+# True 时所有 log_* 调用静默返回
+_privacy_mode: bool = False
+
+
+def set_privacy_mode(enabled: bool) -> None:
+    """设置进程内隐私模式开关。
+
+    Args:
+        enabled: True 启用（不记录信号），False 关闭（正常记录）。
+    """
+    global _privacy_mode
+    _privacy_mode = enabled
+    logger.info("信号记录隐私模式: %s", "启用（不记录）" if enabled else "关闭")
+
+
+def is_privacy_mode() -> bool:
+    """查询当前隐私模式状态。"""
+    return _privacy_mode
 
 
 def log_signal(signal_type: str, **data) -> None:
@@ -44,6 +68,9 @@ def log_signal(signal_type: str, **data) -> None:
             session_id="session_abc",
         )
     """
+    if _privacy_mode:
+        logger.debug("隐私模式启用，跳过信号记录: %s", signal_type)
+        return
     try:
         _SIGNALS_FILE.parent.mkdir(parents=True, exist_ok=True)
         entry = {

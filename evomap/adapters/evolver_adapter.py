@@ -63,6 +63,17 @@ class EvolverAdapter:
             logger.warning("Evolver 守护进程已在运行")
             return
 
+        # 校验 evolver_path 是真实目录且包含 index.js，防止路径注入
+        index_js = self._evolver_path / "index.js"
+        if not self._evolver_path.is_dir() or not index_js.is_file():
+            logger.error(
+                "Evolver 路径无效: %s（缺少 index.js），拒绝启动子进程",
+                self._evolver_path,
+            )
+            raise FileNotFoundError(
+                f"Evolver 路径无效或缺少 index.js: {self._evolver_path}"
+            )
+
         # 确保内存目录存在
         self._memory_dir.mkdir(parents=True, exist_ok=True)
 
@@ -123,9 +134,15 @@ class EvolverAdapter:
         return self._running and self._process is not None and self._process.returncode is None
 
     async def _read_output(self):
-        """后台读取子进程 stdout/stderr。"""
+        """后台读取子进程 stdout/stderr。
+
+        同时 drain stderr 防止管道缓冲区满导致子进程写阻塞假死；
+        异常记录到日志而非静默吞掉，便于排查子进程崩溃。
+        """
         if self._process is None:
             return
+        # 在独立 task 中 drain stderr，避免管道缓冲区满阻塞子进程
+        asyncio.create_task(self._drain_stderr())
         try:
             while self._running and self._process.returncode is None:
                 if self._process.stdout:
@@ -133,13 +150,31 @@ class EvolverAdapter:
                         self._process.stdout.readline(), timeout=1.0
                     )
                     if line:
-                        logger.debug("[evolver] %s", line.decode().rstrip())
+                        logger.debug("[evolver] %s", line.decode(errors="replace").rstrip())
                     else:
                         break
         except asyncio.TimeoutError:
             pass
-        except Exception:
+        except Exception as e:
+            logger.warning("读取 Evolver stdout 失败: %s", e)
+
+    async def _drain_stderr(self):
+        """持续读取子进程 stderr，避免管道缓冲区满导致子进程阻塞。"""
+        if self._process is None or self._process.stderr is None:
+            return
+        try:
+            while self._running and self._process.returncode is None:
+                line = await asyncio.wait_for(
+                    self._process.stderr.readline(), timeout=1.0
+                )
+                if line:
+                    logger.debug("[evolver stderr] %s", line.decode(errors="replace").rstrip())
+                else:
+                    break
+        except asyncio.TimeoutError:
             pass
+        except Exception as e:
+            logger.debug("读取 Evolver stderr 失败: %s", e)
 
     # ========== 单次进化 ==========
     # 来源: evolver CLI 单次运行
@@ -218,7 +253,8 @@ class EvolverAdapter:
                     except json.JSONDecodeError:
                         continue
             return events
-        except Exception:
+        except (OSError, json.JSONDecodeError) as e:
+            logger.warning("读取进化事件失败: %s", e)
             return []
 
     # ========== 辅助方法 ==========
@@ -229,9 +265,9 @@ class EvolverAdapter:
         A2A 协议需要 A2A_NODE_ID 和 A2A_NODE_SECRET 才能参与 Hub 网络。
         evolver 的 a2aProtocol.js 也会自动读取 ~/.evomap/node_id，
         但 A2A_NODE_SECRET 需要通过环境变量传递。
-        """
-        from pathlib import Path
 
+        出于安全考虑，日志中不输出任何凭据片段（即使是 debug 级别）。
+        """
         evomap_dir = Path.home() / ".evomap"
         node_id_file = evomap_dir / "node_id"
         node_secret_file = evomap_dir / "node_secret"
@@ -241,7 +277,7 @@ class EvolverAdapter:
                 node_id = node_id_file.read_text(encoding="utf-8").strip()
                 if node_id:
                     env["A2A_NODE_ID"] = node_id
-                    logger.debug("A2A_NODE_ID 已注入: %s", node_id[:16] + "...")
+                    logger.debug("A2A_NODE_ID 已从文件注入")
         except Exception as e:
             logger.warning("读取 node_id 失败: %s", e)
 
@@ -250,7 +286,7 @@ class EvolverAdapter:
                 node_secret = node_secret_file.read_text(encoding="utf-8").strip()
                 if node_secret:
                     env["A2A_NODE_SECRET"] = node_secret
-                    logger.debug("A2A_NODE_SECRET 已注入")
+                    logger.debug("A2A_NODE_SECRET 已从文件注入")
         except Exception as e:
             logger.warning("读取 node_secret 失败: %s", e)
 

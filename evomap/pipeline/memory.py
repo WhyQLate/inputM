@@ -26,6 +26,9 @@ async def persist_conversation(
 ) -> None:
     """保存一轮对话到文件记忆系统，达阈值时自动触发归档。
 
+    隐私模式（PRIVACY_MODE=true）下直接返回，不写入 memory，
+    用于"临时对话"场景。
+
     Args:
         memory: 文件记忆系统实例。
         session_id: 会话 ID。
@@ -33,6 +36,15 @@ async def persist_conversation(
         assistant_reply: LLM 回复文本。
         auto_archive_threshold: 消息数阈值，超出后自动归档。
     """
+    # 隐私模式：不写入 memory
+    try:
+        from evomap.pipeline.signal_logger import is_privacy_mode
+        if is_privacy_mode():
+            logger.info("隐私模式启用，跳过对话持久化: session=%s", session_id)
+            return
+    except Exception:
+        pass
+
     try:
         await memory.save_conversation(session_id, user_msg, assistant_reply)
     except Exception as e:

@@ -26,6 +26,7 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import time
@@ -98,10 +99,10 @@ class SharedBridge:
                             default.copy() if isinstance(default, dict) else default
                         )
             else:
-                self._state = json.loads(json.dumps(_DEFAULT_STATE))  # 深拷贝
+                self._state = copy.deepcopy(_DEFAULT_STATE)
         except Exception as e:
             logger.warning("加载共享状态失败，使用默认值: %s", e)
-            self._state = json.loads(json.dumps(_DEFAULT_STATE))
+            self._state = copy.deepcopy(_DEFAULT_STATE)
         return self._state
 
     def save(self) -> None:
@@ -122,23 +123,39 @@ class SharedBridge:
 
     # ========== 进化产物写入（EvolutionConsumer 调用） ==========
 
-    def apply_persona_override(self, prompt: str, gene_id: str = "") -> None:
-        """应用人格补正 prompt 覆盖（inputmethod 候选生成器读取）。"""
+    def apply_persona_override(
+        self, prompt: str, gene_id: str = "", persona_id: str = "cat"
+    ) -> None:
+        """应用人格补正 prompt 覆盖（inputmethod 候选生成器读取）。
+
+        Args:
+            prompt: 进化 prompt 内容。
+            gene_id: Gene ID。
+            persona_id: 人格 ID，不同人格的进化产物隔离存储。
+        """
         overrides = self._state["evolution"]["persona_overrides"]
-        # 避免重复
+        # 避免重复（同人格下相同 prompt 不重复添加）
         for item in overrides:
-            if item.get("prompt") == prompt:
+            if (
+                item.get("prompt") == prompt
+                and item.get("persona_id", "cat") == persona_id
+            ):
                 return
         overrides.append({
             "prompt": prompt,
             "gene_id": gene_id,
+            "persona_id": persona_id,
             "applied_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         })
-        # 最多保留 10 条覆盖
-        if len(overrides) > 10:
-            self._state["evolution"]["persona_overrides"] = overrides[-10:]
+        # 最多保留 20 条覆盖（每个人格最多 10 条）
+        if len(overrides) > 20:
+            # 优先保留最近的人格记录
+            self._state["evolution"]["persona_overrides"] = overrides[-20:]
         self.save()
-        logger.info("人格补正覆盖已写入共享状态: %s...", prompt[:50])
+        logger.info(
+            "人格补正覆盖已写入共享状态 (persona=%s): %s...",
+            persona_id, prompt[:50]
+        )
 
     def apply_behavior_tuning(self, key: str, value) -> None:
         """应用行为调优参数。"""
@@ -344,10 +361,14 @@ class SharedBridge:
 
     # ========== 读取接口（inputmethod 候选生成器调用） ==========
 
-    def get_persona_overrides(self) -> list[str]:
-        """获取人格补正 prompt 覆盖列表。"""
+    def get_persona_overrides(self, persona_id: str = "cat") -> list[str]:
+        """获取人格补正 prompt 覆盖列表（按人格 ID 过滤）。"""
         overrides = self._state["evolution"]["persona_overrides"]
-        return [item["prompt"] for item in overrides]
+        return [
+            item["prompt"]
+            for item in overrides
+            if item.get("persona_id", "cat") == persona_id
+        ]
 
     def get_behavior_tuning(self, key: str, default=None):
         """获取行为调优参数。"""

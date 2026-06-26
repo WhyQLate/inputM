@@ -13,11 +13,30 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# session_id 白名单：仅允许字母、数字、下划线、短横线，防路径遍历与 glob 注入
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _sanitize_session_id(session_id: str) -> str:
+    """清洗 session_id，防止路径遍历与 glob 元字符注入。
+
+    仅允许字母/数字/下划线/短横线；非法输入用下划线替换危险字符。
+    空值返回 "default"。
+    """
+    if not session_id:
+        return "default"
+    if _SESSION_ID_RE.match(session_id):
+        return session_id
+    # 对非法字符做转义，保留可见性
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", session_id)
+    return cleaned or "default"
 
 
 class FileMemory:
@@ -45,7 +64,8 @@ class FileMemory:
         logger.info("文件记忆系统已初始化: %s", self._storage)
 
     def _session_file(self, session_id: str) -> Path:
-        return self._sessions_dir / f"{session_id}.json"
+        safe_id = _sanitize_session_id(session_id)
+        return self._sessions_dir / f"{safe_id}.json"
 
     def _load_session(self, session_id: str) -> list[dict[str, Any]]:
         """加载会话历史。"""
@@ -180,7 +200,8 @@ class FileMemory:
         # 搜索归档文件
         if self._archives_dir.exists():
             keywords = [w for w in query.split() if len(w) > 1] or [query]
-            for archive in self._archives_dir.glob(f"{session_id}_*.json"):
+            safe_id = _sanitize_session_id(session_id)
+            for archive in self._archives_dir.glob(f"{safe_id}_*.json"):
                 try:
                     messages = json.loads(archive.read_text(encoding="utf-8"))
                     for msg in messages:

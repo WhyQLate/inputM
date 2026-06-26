@@ -4,13 +4,25 @@
 
 ## 功能概览
 
-- **语音输入**：按住快捷键说话，Whisper STT 识别，候选栏立即显示原话
+- **语音输入**：按住快捷键说话，FunASR/Whisper STT 识别，候选栏立即显示原话
+- **实时转写**：录音过程中定时显示中间识别结果（FunASR 伪流式，可通过 `STT_STREAMING_ENABLED` 开关）
 - **人格补正**：LLM 用指定人格（默认猫娘）的语气补正文本，流式打字机效果
+- **场景感知**：自动检测前台窗口（IDE/聊天/浏览器/办公等 7 类），让补正更贴合当前场景
+- **方言识别**：FunASR 支持 6 种方言（普通话/粤语/四川话/上海话/闽南语/客家话）
 - **意见反馈**：对补正不满意时再按快捷键说出意见，Agent 根据意见重新补正
 - **智能体执行**：意见中需要查阅数据/搜索时，OpenHuman Agent 真实执行操作，结果融入补正
+- **后台处理项**：OpenHuman 唤起后，候选栏 ✓ 变为 →，点击 → 派发到后台，桌宠头顶显示转圈处理项，完成后变 ✓，支持多个并发叠加
+- **自定义人格**：右键桌宠可添加/删除自定义人格（ID + 名称 + 风格提示），无需改配置文件
+- **人格市场**：通过 CLI `/persona market` 从 EvoMap Hub 下载人格或上传自定义人格共享
+- **多 LLM Provider**：内置 8 种 provider 预设（OpenAI/DeepSeek/千问/SiliconFlow/Ollama/Anthropic/Moonshot/自定义），CLI `/llm` 一键切换
+- **隐私模式**：CLI `/privacy on` 启用后不写入 memory 和信号日志，用于"临时对话"
+- **CLI 流式输出**：双击桌宠打开 CLI，OpenHuman 的思考过程、工具调用、返回结果实时流式显示
+- **历史记录面板**：CLI `/history` 打开三标签页面板（对话历史/用户信号/进化产物）
+- **数据导出**：CLI `/export` 导出 JSON/Markdown 格式的对话/信号/进化产物
 - **记忆系统**：所有对话记录存入 JSON 文件记忆，支持上下文检索
 - **自进化**：Evolver 定期分析对话记录，自动优化 Agent 配置和 prompt
 - **桌宠 UI**：桌面悬浮桌宠，双击进入 CLI 终端模式
+- **安全加固**：SSRF 防护（DNS 解析 + IP 黑名单）、会话 ID 白名单校验、子进程引用管理、危险工具审批
 
 ## 系统要求
 
@@ -28,6 +40,13 @@
 ```bash
 cd inputM
 pip install -e ".[all]"
+```
+
+如需运行测试套件（137 个用例）：
+
+```bash
+pip install -e ".[dev]"
+python -m pytest
 ```
 
 ### 2. 配置 LLM API Key
@@ -48,7 +67,11 @@ LLM_MODEL=deepseek-ai/DeepSeek-V4-Flash
 | DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` |
 | 通义千问 | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` |
 | SiliconFlow | `https://api.siliconflow.cn/v1` | `deepseek-ai/DeepSeek-V4-Flash` |
+| Anthropic | `https://api.anthropic.com/v1` | `claude-3-5-haiku-latest` |
+| Moonshot Kimi | `https://api.moonshot.cn/v1` | `moonshot-v1-8k` |
 | 本地 Ollama | `http://localhost:11434/v1` | `qwen2.5:7b` |
+
+> **CLI 快捷切换**：启动后在 CLI 终端输入 `/llm list` 查看所有 provider，`/llm switch deepseek` 一键切换（自动设置 base_url 和 model）。
 
 ### 3. 启动
 
@@ -99,12 +122,12 @@ cargo build -j 1                             # -j 1 限制并行，避免链接�
 # 设置环境变量（OPENHUMAN_AGENTBOX_MODE=1 绕过后端 session 检查，允许使用自定义 LLM provider）
 $env:OPENHUMAN_AGENTBOX_MODE = "1"
 
-# 启动 JSON-RPC 服务（默认 127.0.0.1:7788）
-F:\oh-target\debug\openhuman-core.exe run --host 127.0.0.1 --port 7788 --jsonrpc-only
+# 启动服务（端口 6186，与 config/.env 中 OPENHUMAN_BASE_URL 一致）
+F:\oh-target\debug\openhuman-core.exe serve --port 6186
 
 # 启动后会在 ~/.openhuman/core.token 自动生成鉴权 Token
 # 看到以下日志表示成功：
-# [core] OpenHuman core is ready — listening on http://127.0.0.1:7788
+# [core] OpenHuman core is ready — listening on http://127.0.0.1:6186
 ```
 
 > **重要**：必须设置 `OPENHUMAN_AGENTBOX_MODE=1`，否则 Agent 调用会报
@@ -140,7 +163,7 @@ $body = @{
         subconscious_provider = "custom:deepseek-ai/DeepSeek-V4-Flash"
     }
 } | ConvertTo-Json -Depth 3
-Invoke-WebRequest -Uri "http://127.0.0.1:7788/rpc" -Method POST -Body $body -Headers $headers -UseBasicParsing
+Invoke-WebRequest -Uri "http://127.0.0.1:6186/rpc" -Method POST -Body $body -Headers $headers -UseBasicParsing
 
 # 2. 禁用 web_search（managed 模式需要后端 session，headless 模式不可用）
 $body2 = @{
@@ -148,7 +171,7 @@ $body2 = @{
     method = "openhuman.config_update_search_settings"
     params = @{ engine = "disabled" }
 } | ConvertTo-Json -Depth 3
-Invoke-WebRequest -Uri "http://127.0.0.1:7788/rpc" -Method POST -Body $body2 -Headers $headers -UseBasicParsing
+Invoke-WebRequest -Uri "http://127.0.0.1:6186/rpc" -Method POST -Body $body2 -Headers $headers -UseBasicParsing
 
 # 3. 禁用 cloud embeddings（headless 模式无后端 session，embedding 会失败）
 $body3 = @{
@@ -156,7 +179,7 @@ $body3 = @{
     method = "openhuman.config_update_memory_settings"
     params = @{ embedding_provider = "none" }
 } | ConvertTo-Json -Depth 3
-Invoke-WebRequest -Uri "http://127.0.0.1:7788/rpc" -Method POST -Body $body3 -Headers $headers -UseBasicParsing
+Invoke-WebRequest -Uri "http://127.0.0.1:6186/rpc" -Method POST -Body $body3 -Headers $headers -UseBasicParsing
 ```
 
 > **工具可用性说明**：
@@ -185,7 +208,7 @@ Get-Content "$env:USERPROFILE\.openhuman\core.token"
 ### 方式三：Docker 部署
 
 ```bash
-docker run -d --name openhuman-core -p 7788:7788 \
+docker run -d --name openhuman-core -p 6186:6186 \
   -e OPENHUMAN_CORE_TOKEN="$(openssl rand -hex 32)" \
   -e BACKEND_URL=https://api.tinyhumans.ai \
   -v openhuman-workspace:/home/openhuman/.openhuman \
@@ -199,18 +222,18 @@ Docker 模式需手动设置 `OPENHUMAN_AUTH_TOKEN` 环境变量为上面生成�
 启动输入法后，日志中出现以下信息表示 OpenHuman 已连接：
 
 ```
-OpenHuman 智能体已连接: http://127.0.0.1:7788 version=0.57.x
+OpenHuman 智能体已连接: http://127.0.0.1:6186 version=0.57.x
 ```
 
 也可手动验证：
 
 ```powershell
 # 健康检查
-Invoke-WebRequest http://127.0.0.1:7788/health -UseBasicParsing
+Invoke-WebRequest http://127.0.0.1:6186/health -UseBasicParsing
 
 # JSON-RPC 调用
 $token = Get-Content "$env:USERPROFILE\.openhuman\core.token"
-Invoke-WebRequest http://127.0.0.1:7788/rpc -Method POST `
+Invoke-WebRequest http://127.0.0.1:6186/rpc -Method POST `
   -Body '{"jsonrpc":"2.0","id":1,"method":"core.version","params":{}}' `
   -Headers @{ "Authorization" = "Bearer $token" } `
   -ContentType "application/json"
@@ -280,8 +303,9 @@ Evolver 生成的进化产物：
 |--------|--------|------|
 | **LLM 配置** | | |
 | `LLM_API_KEY` | （必填） | LLM API 密钥 |
-| `LLM_BASE_URL` | `https://api.deepseek.com/v1` | API 基础 URL |
-| `LLM_MODEL` | `deepseek-chat` | 模型名称 |
+| `LLM_PROVIDER` | `custom` | LLM provider 预设（openai/deepseek/qwen/siliconflow/ollama/anthropic/moonshot/custom） |
+| `LLM_BASE_URL` | （随 provider） | API 基础 URL，未设置时回退到 provider 预设 |
+| `LLM_MODEL` | （随 provider） | 模型名称，未设置时回退到 provider 预设 |
 | `LLM_TIMEOUT` | `60` | 请求超时（秒） |
 | **记忆系统** | | |
 | `MEMORY_STORAGE_PATH` | `./data/memory` | 对话记忆存储路径 |
@@ -289,12 +313,16 @@ Evolver 生成的进化产物：
 | `AUTO_ARCHIVE_THRESHOLD` | `50` | 对话归档阈值 |
 | **Agent 人格** | | |
 | `PERSONA` | `猫娘` | 人格名称（可改为傲娇少女、温柔学姐等） |
+| `PERSONA_ID` | `cat` | 人格 ID（cat/business/自定义） |
+| **隐私模式** | | |
+| `PRIVACY_MODE` | `false` | 隐私模式（启用后不写入 memory 和信号日志，可用 CLI `/privacy` 切换） |
 | **OpenHuman 智能体** | | |
 | `OPENHUMAN_ENABLED` | `true` | 是否启用 |
-| `OPENHUMAN_BASE_URL` | `http://127.0.0.1:7788` | 服务地址 |
+| `OPENHUMAN_BASE_URL` | `http://127.0.0.1:6186` | 服务地址 |
 | `OPENHUMAN_AUTH_TOKEN` | （自动读取） | RPC 鉴权 Token，留空自动从 `~/.openhuman/core.token` 读取 |
 | `OPENHUMAN_AGENT_ID` | （空） | Agent profile ID（留空用默认） |
-| `OPENHUMAN_TIMEOUT` | `60` | Agent 回复超时（秒） |
+| `OPENHUMAN_TIMEOUT` | `86400` | Agent 回复超时（秒，86400=实质不限制，后台处理项跟踪进度） |
+| `OPENHUMAN_BINARY` | （空） | OpenHuman 可执行文件路径（留空自动查找 ~/.cargo/bin 和源码编译产物） |
 | **Evolver 自进化** | | |
 | `EVOLVER_ENABLED` | `true` | 是否启用 |
 | `EVOLVER_PATH` | （空） | Evolver 项目路径 |
@@ -306,10 +334,14 @@ Evolver 生成的进化产物：
 
 | 配置项 | 默认值 | 说明 |
 |--------|--------|------|
-| `STT_MODEL` | `base` | Whisper 模型（tiny/base/small/medium） |
+| `STT_ENGINE` | `auto` | STT 引擎（auto/funasr/whisper，auto 优先 funasr） |
+| `STT_MODEL` | `paraformer-zh` | STT 模型（FunASR: paraformer-zh / Whisper: tiny/base/small/medium） |
 | `STT_LANGUAGE` | `zh` | 语音识别语言 |
 | `STT_DEVICE` | `auto` | 推理设备（auto/cpu/cuda） |
 | `STT_COMPUTE_TYPE` | `int8` | 计算精度 |
+| `STT_DIALECT` | `mandarin` | 方言（mandarin/cantonese/sichuan/shanghai/minnan/hakka，可用 CLI `/dialect` 切换） |
+| `STT_STREAMING_ENABLED` | `false` | 实时转写开关（录音过程中显示中间识别结果） |
+| `STT_STREAMING_INTERVAL` | `1.5` | 实时转写轮询间隔（秒） |
 | `VOICE_HOTKEY` | `ctrl+alt+v` | 语音输入快捷键 |
 | `QUICK_HOTKEY` | `ctrl+alt+q` | 快速唤起快捷键 |
 | `PET_SIZE` | `64` | 桌宠尺寸 |
@@ -356,10 +388,61 @@ Evolver 生成的进化产物：
 3. 输入文本并回车，与 Agent 对话：
    - **OpenHuman 已连接**: 消息直接发送给 OpenHuman Agent，支持工具调用（查阅数据、搜索、文件操作等）
    - **OpenHuman 未连接**: 回退到纯 LLM 对话
-4. Agent 回复显示在终端中
+4. **流式输出**：Agent 的思考过程、工具调用、返回结果实时显示在终端中：
+   - `思考: ...` — 主 Agent 思考增量累积显示（不刷屏）
+   - `[agent_id#iteration] 思考: ...` — 子 Agent 思考增量按迭代分组累积
+   - `调用工具: 工具名(参数)` — 每次工具调用追加新行
+   - `工具返回: 结果摘要` — 工具返回结果追加新行
+   - `等待审批: 工具名（已自动批准）` — 工具审批状态
+   - `完成：最终回复` — Agent 完成后的最终回复
 5. 点击 **"填入"** 按钮将回复注入当前焦点窗口
 
 CLI 终端使用独立的对话线程（`cli_<session_id>`），与语音输入的对话线程隔离，互不干扰。
+
+### CLI 命令速查
+
+在 CLI 终端中输入 `/` 开头的命令管理系统配置：
+
+| 命令 | 说明 |
+|------|------|
+| `/help` | 显示所有可用命令 |
+| `/privacy [on\|off\|status]` | 隐私模式开关（启用后不写入 memory 和信号日志） |
+| `/dialect <方言>` | 切换 STT 方言（mandarin/cantonese/sichuan/shanghai/minnan/hakka） |
+| `/llm list` | 列出所有 LLM provider 预设 |
+| `/llm switch <provider>` | 切换 LLM provider（自动设置 base_url 和 model） |
+| `/persona list` | 列出所有人格（预设 + 自定义） |
+| `/persona <名称>` | 切换到指定人格 |
+| `/persona market search <关键词>` | 搜索 EvoMap Hub 人格市场 |
+| `/persona market upload` | 上传当前人格到 Hub 共享 |
+| `/persona market install <asset_id>` | 从 Hub 下载并安装人格 |
+| `/export [json\|markdown] [all\|memory\|signals\|genes]` | 导出数据到 `data/memory/exports/` |
+| `/history` | 打开历史记录面板（对话/信号/进化产物三标签页） |
+
+### 桌宠头顶处理项（后台任务可视化）
+
+当 OpenHuman 唤起处理时，用户无需等待，可将任务派发到后台：
+
+1. **OpenHuman 唤起**：意见反馈需要执行操作时，人格补正行的 ✓ 自动变为 →
+2. **点击 → 派发**：候选栏关闭，桌宠头顶出现处理项卡片（转圈动画 + 任务摘要）
+3. **后台处理**：OpenHuman 在后台继续执行，用户可继续其他输入
+4. **完成通知**：处理完成后转圈变为 ✓，点击 ✓ 恢复候选框显示结果
+5. **并发叠加**：支持多个后台处理项同时存在，在桌宠头顶向上叠加
+
+> 处理项跟随桌宠位置移动，拖拽桌宠时处理项自动跟随。
+
+### 自定义人格
+
+通过右键桌宠菜单管理人格，无需修改配置文件：
+
+1. **右键桌宠** → 显示人格切换菜单
+2. **预设人格**：猫娘、商务助手
+3. **添加自定义人格** → 填写对话框：
+   - 人格 ID（英文唯一标识，如 `pirate`、`loli`）
+   - 显示名称（如 `海盗`、`萝莉`）
+   - 风格提示（描述语气风格，如 `说话像海盗，自称"本船长"`）
+4. **删除自定义人格** → 从子菜单选择删除
+5. 自定义人格持久化到 `~/.inputmethod/personas.json`，重启不丢失
+6. 自定义人格的桌宠资产回退到猫娘样式
 
 ### 桌宠交互
 
@@ -378,19 +461,26 @@ CLI 终端使用独立的对话线程（`cli_<session_id>`），与语音输入�
 ```
 inputM/
 ├── inputmethod/              # 输入法主包
-│   ├── app.py                # 主应用入口
-│   ├── config.py             # 配置加载（含 OpenHuman Token 自动读取）
+│   ├── app.py                # 主应用入口（事件循环 + CLI 命令分发 + 流式转写集成）
+│   ├── config.py             # 配置加载（LLM provider 预设 + 隐私模式 + 方言）
 │   ├── agent/                # AI 候选生成
 │   │   ├── candidates.py     # 候选生成器（人格补正 + OpenHuman 接入）
-│   │   └── ops.py            # Agent 操作
+│   │   ├── ops.py            # Agent 操作
+│   │   ├── tools.py          # LLM 工具定义（get_current_date）
+│   │   ├── context_sensing.py # 场景感知（前台窗口检测 + 7 类应用规则）
+│   │   └── evomap_hub.py     # EvoMap Hub 客户端（资产查询 + 人格市场）
 │   ├── stt/                  # 语音识别
-│   │   ├── engine.py         # Whisper STT 引擎
-│   │   └── capture.py        # 麦克风音频捕获
+│   │   ├── engine.py         # STT 引擎（FunASR/Whisper + 流式接口 + 6 方言）
+│   │   └── capture.py        # 麦克风音频捕获（含 buffer snapshot 支持实时转写）
 │   ├── ui/                   # 桌面 UI
-│   │   ├── pet.py            # 桌宠悬浮窗
-│   │   ├── candidate_bar.py  # 候选栏（支持流式追加/打字机/清除）
-│   │   ├── cli_terminal.py   # CLI 终端
+│   │   ├── pet.py            # 桌宠悬浮窗（含右键人格菜单、自定义人格管理）
+│   │   ├── candidate_bar.py  # 候选栏（支持流式追加/打字机/✓→→动态切换）
+│   │   ├── cli_terminal.py   # CLI 终端（含流式进度更新 + CLI 命令分发）
+│   │   ├── task_overlay.py   # 桌宠头顶处理项叠加层（后台任务可视化）
+│   │   ├── history_panel.py  # 历史记录面板（三标签页：对话/信号/进化产物）
 │   │   └── tray.py           # 系统托盘
+│   ├── tools/                # 维护工具
+│   │   └── data_exporter.py  # 数据导出（JSON/Markdown 双格式）
 │   ├── input/                # 文本注入
 │   │   └── injector.py       # 剪贴板+模拟粘贴
 │   └── hotkey/               # 全局快捷键
@@ -398,47 +488,58 @@ inputM/
 ├── evomap/                   # 核心服务模块
 │   ├── adapters/             # 适配器
 │   │   ├── llm_adapter.py    # LLM 适配器（OpenAI 兼容，含流式）
-│   │   ├── file_memory.py    # 文件记忆系统
-│   │   ├── openhuman_adapter.py  # OpenHuman JSON-RPC 客户端
-│   │   └── evolver_adapter.py    # Evolver 进化引擎适配器
+│   │   ├── file_memory.py    # 文件记忆系统（含会话 ID 校验）
+│   │   ├── openhuman_adapter.py  # OpenHuman JSON-RPC 客户端（含 SSRF 防护 + SSE 流式）
+│   │   └── evolver_adapter.py    # Evolver 进化引擎适配器（含子进程管理）
 │   ├── evolution/            # 自进化模块
 │   │   ├── manager.py        # 进化管理器（轮询+消费循环）
 │   │   └── consumer.py       # 进化产物消费者（应用到 OpenHuman）
 │   └── pipeline/             # 管道
 │       ├── agent.py          # LLM 推理管道
 │       ├── context.py        # 上下文增强管道
-│       └── memory.py         # 记忆存储管道
+│       ├── memory.py         # 记忆存储管道（含隐私模式跳过）
+│       ├── signal_logger.py  # 用户行为信号记录（含隐私模式跳过）
+│       └── route_evolver.py  # 路由进化器（误判检测 + 关键词进化）
 ├── openhuman/                # OpenHuman Core 源码（Rust，可编译为 openhuman-core.exe）
 │   ├── src/                  # Rust 源码
 │   ├── Cargo.toml            # Rust 依赖声明
 │   └── rust-toolchain.toml   # Rust 工具链版本
+├── tests/                    # pytest 测试套件（137 个用例）
 ├── config/                   # 配置文件
-│   ├── .env                  # 主配置（LLM/OpenHuman/Evolver）
+│   ├── .env                  # 主配置（LLM/OpenHuman/Evolver/STT/隐私模式）
+│   ├── .env.example          # 配置模板（不含密钥，含所有 provider 示例）
 │   └── inputmethod.env       # 输入法配置
 ├── data/                     # 运行时数据
-│   ├── memory/               # 对话记忆（JSON）
+│   ├── memory/               # 对话记忆 + 信号 + 进化产物 + 导出
 │   └── skills/               # Evolver 生成的技能文件
 ├── assets/pet/               # 桌宠素材
 ├── start.py                  # 启动脚本
-├── pyproject.toml            # 依赖声明
+├── pyproject.toml            # 依赖声明（含 dev 测试依赖 + pytest 配置）
 └── README.md                 # 本文件
 ```
 
 ## 数据流
 
 ```
-语音输入: Ctrl+Alt+V → 录音 → Whisper STT → 候选栏显示原话
-  → LLM 流式生成人格补正（打字机效果）→ 存入 memory
+语音输入: Ctrl+Alt+V → 录音 → FunASR/Whisper STT → 候选栏显示原话
+  → [实时转写] 录音中定时 recognize_partial 显示中间结果
+  → [场景感知] 检测前台窗口，注入 LLM prompt
+  → LLM 流式生成人格补正（打字机效果）→ 存入 memory（隐私模式下跳过）
 
 意见反馈: 候选栏可见时 Ctrl+Alt+V → 录音 → STT 识别意见
   → 清除其他候选 → 显示意见
   → LLM 判断是否需要执行操作
-    → 需要: OpenHuman Agent 执行操作 → 结果融入补正
+    → 需要: OpenHuman Agent 执行操作 → ✓ 变为 → → 点击 → 派发后台 → 桌宠头顶处理项
     → 不需要: 直接根据意见调整补正
-  → LLM 流式生成新补正 → 存入 memory
+  → LLM 流式生成新补正 → 存入 memory（隐私模式下跳过）
+
+后台处理: 点击 → → 候选栏关闭 → 桌宠头顶处理项（转圈）
+  → OpenHuman 后台执行 → CLI 实时显示思考/工具调用/返回
+  → 完成后转圈变 ✓ → 点击 ✓ 恢复候选框 → 结果填入
 
 自进化: Evolver 定期轮询 memory → 分析对话记录 → 生成进化基因
   → EvolutionConsumer 应用到 OpenHuman（更新 prompt/配置/技能）
+  → RouteEvolver 分析路由日志 → 优化 LLM/OpenHuman 分流关键词
 ```
 
 ## 降级行为
@@ -446,12 +547,45 @@ inputM/
 | 缺失依赖 | 降级行为 |
 |----------|----------|
 | LLM_API_KEY 未配置 | 桌宠显示离线状态，候选生成不可用 |
-| faster-whisper | 语音输入不可用，快速唤起仍可使用 |
-| OpenHuman 未运行 | 意见反馈中跳过 Agent 操作，仅做纯 LLM 补正 |
+| FunASR | 回退到 Whisper STT（中文识别效果略差） |
+| faster-whisper + FunASR 均未安装 | 语音输入不可用，快速唤起仍可使用 |
+| 实时转写关闭（`STT_STREAMING_ENABLED=false`） | 录音过程中不显示中间结果，松开快捷键后一次性识别 |
+| 隐私模式启用（`/privacy on`） | 不写入 memory 和信号日志，对话不留痕 |
+| OpenHuman 未运行 | 意见反馈中跳过 Agent 操作，仅做纯 LLM 补正，→ 按钮不出现 |
 | OpenHuman Token 未找到 | 同上（环境变量和 `~/.openhuman/core.token` 均未设置时降级） |
 | Evolver 未配置/Node.js 未安装 | 自进化静默降级，不影响其他功能 |
 | pyperclip/keyboard | 文本注入不可用，候选仍可显示 |
 | PyQt6 | **无法启动**（UI 核心依赖） |
+
+## 安全
+
+### SSRF 防护
+
+OpenHuman Agent 通过 `http_request` 工具访问外部 URL 时，适配器层（[openhuman_adapter.py](file:///f:/untitled/evomap/.trae/inputM/evomap/adapters/openhuman_adapter.py)）内置 SSRF 防护：
+
+- **协议白名单**：仅允许 `http`/`https`，拒绝 `file`/`ftp`/`javascript`/`data` 等
+- **IP 黑名单**：禁止访问私有地址（10.x/172.16-31.x/192.168.x）、环回地址、链路本地、保留地址
+- **IPv4-mapped IPv6 归一化**：防止 `::ffff:127.0.0.1` 等映射地址绕过
+- **载波级 NAT 拦截**：拦截 100.64.0.0/10 段
+- **DNS 解析校验**：域名解析后校验所有 IP，防止域名绕过（如 evil.com → 127.0.0.1）
+- **云元数据黑名单**：禁止 `169.254.169.254`、`metadata.google.internal` 等云平台元数据地址
+
+### 会话 ID 校验
+
+文件记忆系统（[file_memory.py](file:///f:/untitled/evomap/.trae/inputM/evomap/adapters/file_memory.py)）对所有会话 ID 做白名单校验（`^[A-Za-z0-9_-]+$`），防止路径遍历攻击。
+
+### 子进程管理
+
+- Evolver 子进程启动前校验 `index.js` 存在性，防止路径注入
+- OpenHuman 子进程保存引用，支持优雅终止（SIGTERM → kill）
+- `CREATE_NO_WINDOW` 标志防止子进程弹出控制台窗口
+
+### 其他
+
+- 自定义人格文件权限限制为 `0600`（POSIX）
+- 危险工具（shell/file_write）需审批，非危险工具自动批准
+- 隐私模式不写入 memory 和信号日志
+- `config/inputmethod.env` 已加入 `.gitignore`，防止敏感配置泄露
 
 ## 桌宠素材
 
@@ -479,7 +613,14 @@ A: 快捷键使用 Windows API RegisterHotKey 注册。如果快捷键被其他�
 
 ### Q: 语音识别很慢/首次卡住？
 
-A: 首次使用时 Whisper 需要下载模型（base 约 150MB），已配置 HuggingFace 镜像加速。如需更快速度，将 `STT_MODEL` 改为 `tiny`。
+A: 首次使用时 STT 引擎需要下载模型：
+- **FunASR**（默认，`STT_ENGINE=auto` 优先）：paraformer-zh 模型约 900MB，从 ModelScope 下载
+- **Whisper**（回退）：base 模型约 150MB，从 HuggingFace 下载
+
+如需更快速度：
+- FunASR：首次加载约 50 秒，后续从本地缓存加载（应用启动时自动后台预加载）
+- Whisper：将 `STT_MODEL` 改为 `tiny`
+- 启用实时转写（`STT_STREAMING_ENABLED=true`）可减少等待感，录音过程中显示中间结果
 
 ### Q: 候选文本没有自动填入输入框？
 
@@ -487,15 +628,15 @@ A: 检查 `pyperclip` 和 `keyboard` 是否已安装。某些应用可能阻止�
 
 ### Q: 如何切换人格？
 
-A: 修改 `config/.env` 中的 `PERSONA`，如 `PERSONA=傲娇少女`、`PERSONA=温柔学姐`。重启生效。
+A: 右键桌宠 → 选择人格（猫娘/商务助手/自定义）。也可以通过右键菜单"添加自定义人格"创建新人格，填写 ID、名称和风格提示即可，无需改配置文件，即时生效。自定义人格持久化到 `~/.inputmethod/personas.json`。
 
 ### Q: OpenHuman 连接失败？
 
 A: 
 1. 确认 OpenHuman 服务正在运行（`openhuman-core.exe run` 或桌面应用已启动）
-2. 检查 `OPENHUMAN_BASE_URL` 端口是否与 OpenHuman 启动端口一致（默认 7788）
+2. 检查 `OPENHUMAN_BASE_URL` 端口是否与 OpenHuman 启动端口一致（默认 6186）
 3. 检查 Token 是否可用：环境变量 `OPENHUMAN_AUTH_TOKEN` 优先；未设置则自动从 `~/.openhuman/core.token` 读取
-4. 手动验证服务：`Invoke-WebRequest http://127.0.0.1:7788/health -UseBasicParsing`
+4. 手动验证服务：`Invoke-WebRequest http://127.0.0.1:6186/health -UseBasicParsing`
 5. 查看启动日志是否有 `OpenHuman 智能体已连接` 信息
 
 ### Q: CLI/语音意见调用 Agent 失败（超时 60s）？
@@ -512,7 +653,7 @@ A: Agent 调用失败通常有以下原因：
    - 验证：查看 OpenHuman 日志是否有 `[provider:custom] outbound chat/completions ->` 行
 
 3. **SSE 事件未收到** — adapter 通过 SSE `/events` 端点获取回复。
-   - 验证：`Invoke-WebRequest -Uri "http://127.0.0.1:7788/events?client_id=test" -Headers @{Authorization="Bearer $token"} -UseBasicParsing`
+   - 验证：`Invoke-WebRequest -Uri "http://127.0.0.1:6186/events?client_id=test" -Headers @{Authorization="Bearer $token"} -UseBasicParsing`
 
 ### Q: Agent 说"后端会话已过期，无法使用联网工具"？
 
@@ -526,7 +667,7 @@ A: 这是因为 `web_search` 等 managed 工具需要 OpenHuman 云后端 sessio
    ```powershell
    $body = @{ jsonrpc="2.0"; id=1; method="openhuman.config_update_search_settings";
        params=@{ engine="brave"; brave_api_key="your-brave-api-key" } } | ConvertTo-Json -Depth 3
-   Invoke-WebRequest -Uri "http://127.0.0.1:7788/rpc" -Method POST -Body $body -Headers $headers -UseBasicParsing
+   Invoke-WebRequest -Uri "http://127.0.0.1:6186/rpc" -Method POST -Body $body -Headers $headers -UseBasicParsing
    ```
 
 ### Q: Agent 子 Agent（researcher/tools_agent）调用失败？
@@ -554,3 +695,25 @@ A: 对话记忆以 JSON 文件存储在 `data/memory/` 目录：
 ### Q: 如何修改快捷键？
 
 A: 编辑 `config/inputmethod.env` 中的 `VOICE_HOTKEY` 和 `QUICK_HOTKEY`。格式为 `ctrl+alt+v`、`ctrl+shift+space` 等。避免使用系统保留快捷键（如 `ctrl+space`）。
+
+### Q: 有哪些 CLI 命令可用？
+
+A: 在 CLI 终端（双击桌宠打开）输入 `/help` 查看所有命令。常用命令：
+
+| 命令 | 作用 |
+|------|------|
+| `/privacy on` | 启用隐私模式（不写入 memory 和信号日志） |
+| `/dialect cantonese` | 切换到粤语识别 |
+| `/llm switch deepseek` | 切换 LLM provider |
+| `/persona market search 猫娘` | 搜索人格市场 |
+| `/export markdown all` | 导出全部数据为 Markdown |
+| `/history` | 打开历史记录面板 |
+
+---
+
+## 许可证
+
+本项目采用 [AGPL-3.0](LICENSE) 许可证。
+
+- `openhuman/` 目录内的 OpenHuman Core 源码遵循其原始许可证（见 `openhuman/LICENSE`）
+- 其余代码（`inputmethod/`、`evomap/`、`tests/` 等）采用 AGPL-3.0

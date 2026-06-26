@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import re
@@ -39,6 +40,107 @@ _URL_PATTERN = re.compile(r'https?://[^\s<>"\']+', re.IGNORECASE)
 # 关键：将 URL 替换为预取内容（而非追加），这样 orchestrator 看不到 URL，
 # 就不会委托给 research/setup_skills 子 Agent（子 Agent 在 Windows 上会失败）。
 _URL_PREFETCH_LIMIT = 800
+
+
+def _is_safe_url(url: str) -> bool:
+    """检查 URL 是否安全可预取（防止 SSRF）。
+
+    禁止访问本地地址、内网段、云元数据地址和非 http(s) 协议。
+    对域名做 DNS 解析后校验所有解析 IP，防止域名绕过与 DNS rebinding。
+    """
+    from urllib.parse import urlparse
+
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+
+    if parsed.scheme not in ("http", "https"):
+        return False
+
+    hostname = parsed.hostname
+    if not hostname:
+        return False
+
+    # 禁止 localhost 和常见本地域名
+    if hostname in ("localhost", "0.0.0.0", "::1"):
+        return False
+
+    # 禁止云元数据域名/IP
+    if hostname.lower() in _METADATA_HOSTS:
+        return False
+
+    # 禁止 .local 等本地域名
+    if hostname.endswith(".local") or hostname.endswith(".internal"):
+        return False
+
+    # IP 字面量：直接校验；域名：DNS 解析后校验所有解析 IP
+    try:
+        ip = ipaddress.ip_address(hostname)
+        if _is_unsafe_ip(ip):
+            return False
+    except ValueError:
+        if not _is_hostname_resolved_safe(hostname):
+            return False
+
+    return True
+
+
+# 已知的云元数据域名/IP（AWS/GCP/Azure/阿里云/腾讯云）
+_METADATA_HOSTS = {
+    "metadata.google.internal",
+    "metadata.tencentyun.com",
+    "169.254.169.254",
+    "100.100.100.200",
+}
+
+
+def _is_unsafe_ip(ip) -> bool:
+    """判断 IP 是否不安全（内网/本地/元数据/载波级 NAT 等）。
+
+    覆盖 IPv4 与 IPv6，并将 IPv4-mapped IPv6 地址（::ffff:127.0.0.1）
+    归一化为 IPv4 后再判断，堵住映射地址绕过。
+    """
+    # IPv4-mapped IPv6 归一化
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+
+    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+        return True
+
+    # 拦截载波级 NAT 段 100.64.0.0/10（0x64400000 ~ 0x647FFFFF）
+    if isinstance(ip, ipaddress.IPv4Address):
+        if 0x64400000 <= int(ip) <= 0x647FFFFF:
+            return True
+
+    return False
+
+
+def _is_hostname_resolved_safe(hostname: str) -> bool:
+    """解析域名并校验所有解析 IP，任一不安全则拒绝。
+
+    防止域名绕过（如 evil.com 解析到 127.0.0.1）。
+    注意：完整防御 DNS rebinding 需连接级 IP 钉扎，此处仅做解析时校验。
+    """
+    import socket
+
+    try:
+        infos = socket.getaddrinfo(hostname, None)
+    except socket.gaierror:
+        return False
+
+    for _, _, _, _, sockaddr in infos:
+        ip_str = sockaddr[0]
+        # 去除 IPv6 scope id（如 fe80::1%eth0）
+        if "%" in ip_str:
+            ip_str = ip_str.split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if _is_unsafe_ip(ip):
+            return False
+    return True
 
 
 class OpenHumanError(Exception):
@@ -268,6 +370,9 @@ class OpenHumanAdapter:
         client = await self._get_client()
         url_content_map = {}  # url -> fetched_content
         for url in unique_urls:
+            if not _is_safe_url(url):
+                logger.warning("跳过不安全的 URL（SSRF 防护）: %s", url)
+                continue
             try:
                 resp = await client.get(
                     url,
@@ -401,29 +506,83 @@ class OpenHumanAdapter:
     def _event_to_progress(
         self, event_type: str, event_data: str
     ) -> str | None:
-        """将 SSE 事件类型转换为简洁的进度文本。
+        """将 SSE 事件转换为详细进度文本，包含实际操作内容。
+
+        提取 event_data JSON 中的关键字段（工具名、参数、返回结果、思考增量），
+        让用户能在 CLI 中看到 OpenHuman 具体在做什么。
 
         Returns:
             进度文本，如果事件不需要进度通知则返回 None。
         """
+        try:
+            data = json.loads(event_data) if event_data else {}
+        except (json.JSONDecodeError, TypeError):
+            data = {}
+
         if event_type == "thinking_delta":
-            return "正在思考…"
-        elif event_type == "tool_start":
-            # 尝试从 event_data 中提取工具名
-            try:
-                data = json.loads(event_data) if event_data else {}
-                tool = data.get("tool_name") or data.get("tool") or ""
-                return f"正在执行: {tool}…" if tool else "正在执行工具…"
-            except (json.JSONDecodeError, TypeError):
-                return "正在执行工具…"
-        elif event_type == "tool_done":
-            return "工具执行完成"
+            # 思考增量：提取实际思考文本
+            delta = data.get("delta") or data.get("content") or data.get("text") or ""
+            return f"思考: {delta}" if delta else "正在思考…"
+
         elif event_type == "subagent_thinking_delta":
-            return "子Agent思考中…"
+            # 子 Agent 思考增量：提取实际思考文本
+            delta = data.get("delta") or data.get("content") or data.get("text") or ""
+            # agent 字段可能是 dict（含 agent_id/child_iteration/task_id）或字符串
+            agent = data.get("agent") or data.get("subagent") or ""
+            if isinstance(agent, dict):
+                agent_id = agent.get("agent_id") or agent.get("id") or ""
+                iteration = agent.get("child_iteration")
+                if iteration is not None:
+                    prefix = f"[{agent_id}#{iteration}] " if agent_id else f"[#{iteration}] "
+                else:
+                    prefix = f"[{agent_id}] " if agent_id else ""
+            elif isinstance(agent, str) and agent:
+                prefix = f"[{agent}] "
+            else:
+                prefix = ""
+            return f"{prefix}思考: {delta}" if delta else f"{prefix}子Agent思考中…"
+
+        elif event_type == "tool_start":
+            tool = data.get("tool_name") or data.get("tool") or "(unknown)"
+            # 提取工具参数
+            args = data.get("args") or data.get("arguments") or data.get("input") or ""
+            if isinstance(args, dict):
+                args = json.dumps(args, ensure_ascii=False)
+            args_str = f"({args})" if args else ""
+            return f"调用工具: {tool}{args_str}"
+
+        elif event_type == "tool_done":
+            tool = data.get("tool_name") or data.get("tool") or ""
+            # 提取工具返回结果
+            result = data.get("result") or data.get("output") or data.get("content") or ""
+            if isinstance(result, (dict, list)):
+                result = json.dumps(result, ensure_ascii=False)
+            if result:
+                # 截断过长的结果
+                result_str = result[:200] + "…" if len(str(result)) > 200 else str(result)
+                tool_prefix = f"[{tool}] " if tool else ""
+                return f"{tool_prefix}工具返回: {result_str}"
+            return f"工具完成: {tool}" if tool else "工具执行完成"
+
         elif event_type == "subagent_tool_call":
-            return "子Agent执行中…"
+            tool = data.get("tool_name") or data.get("tool") or ""
+            agent = data.get("agent") or data.get("subagent") or ""
+            args = data.get("args") or data.get("arguments") or data.get("input") or ""
+            if isinstance(args, dict):
+                args = json.dumps(args, ensure_ascii=False)
+            prefix = f"[{agent}] " if agent else ""
+            args_str = f"({args})" if args else ""
+            return f"{prefix}子Agent调用: {tool}{args_str}" if tool else f"{prefix}子Agent执行中…"
+
+        elif event_type == "chat_segment":
+            # 回复片段（流式输出）
+            segment = data.get("segment") or data.get("content") or data.get("text") or ""
+            return f"回复: {segment}" if segment else None
+
         elif event_type == "approval_request":
-            return "等待审批…"
+            tool = data.get("tool_name", "(unknown)")
+            return f"等待审批: {tool}（已自动批准）"
+
         return None
 
     async def send_message(
@@ -484,132 +643,136 @@ class OpenHumanAdapter:
             params["profile_id"] = agent_id
 
         # 5. 启动 SSE 订阅（在发送 chat 之前启动，避免错过事件）
-        #    使用独立的超时配置：连接 10s，读取 600s（SSE 流长时间保持打开）
-        client = await self._get_client()
+        #    使用独立的 httpx client，避免长连接 SSE 占用 RPC 连接池导致
+        #    _rpc_call（如下方 channel_web_chat）无可用连接而阻塞。
         sse_url = f"{self._base_url}/events?client_id={client_id}"
         sse_headers = {"Accept": "text/event-stream"}
         if self._auth_token:
             sse_headers["Authorization"] = f"Bearer {self._auth_token}"
 
         sse_timeout = httpx.Timeout(connect=10.0, read=600.0, write=10.0, pool=10.0)
-        async with client.stream(
-            "GET", sse_url, headers=sse_headers, timeout=sse_timeout
-        ) as sse_resp:
-            if sse_resp.status_code != 200:
-                raise OpenHumanError(
-                    f"SSE subscription failed: HTTP {sse_resp.status_code}"
-                )
+        sse_client = httpx.AsyncClient(timeout=sse_timeout, headers=sse_headers)
+        try:
+            async with sse_client.stream("GET", sse_url) as sse_resp:
+                if sse_resp.status_code != 200:
+                    raise OpenHumanError(
+                        f"SSE subscription failed: HTTP {sse_resp.status_code}"
+                    )
 
-            # 6. 发送 web_chat 消息（SSE 已就绪）
-            ack = await self._rpc_call("openhuman.channel_web_chat", params)
-            logger.debug("web_chat ack: %s", ack)
-            logger.info("web_chat 已发送，等待 SSE 事件 (client_id=%s)", client_id)
+                # 6. 发送 web_chat 消息（SSE 已就绪）
+                ack = await self._rpc_call("openhuman.channel_web_chat", params)
+                logger.debug("web_chat ack: %s", ack)
+                logger.info("web_chat 已发送，等待 SSE 事件 (client_id=%s)", client_id)
 
-            # 7. 从 SSE 流中读取事件，等待 chat_done
-            deadline = time.monotonic() + timeout
-            event_type = None
-            event_data = ""
-            event_count = 0
-            line_count = 0
-            sse_closed_prematurely = True  # 标记是否正常结束
+                # 7. 从 SSE 流中读取事件，等待 chat_done
+                deadline = time.monotonic() + timeout
+                event_type = None
+                event_data = ""
+                event_count = 0
+                line_count = 0
+                sse_closed_prematurely = True  # 标记是否正常结束
 
-            try:
-                async for line in sse_resp.aiter_lines():
-                    line_count += 1
-                    if time.monotonic() > deadline:
-                        sse_closed_prematurely = False
-                        raise OpenHumanError(
-                            f"Agent did not respond within {timeout}s "
-                            f"for thread {thread_id}"
-                        )
+                try:
+                    async for line in sse_resp.aiter_lines():
+                        line_count += 1
+                        if time.monotonic() > deadline:
+                            sse_closed_prematurely = False
+                            raise OpenHumanError(
+                                f"Agent did not respond within {timeout}s "
+                                f"for thread {thread_id}"
+                            )
 
-                    line = line.strip()
-                    if not line:
-                        # 空行 = 事件边界
-                        if event_type:
-                            event_count += 1
-                            # 前 20 个事件详细记录；之后每 100 个事件摘要记录；
-                            # chat_done/chat_error/approval_request 始终记录
-                            if (
-                                event_count <= 20
-                                or event_count % 100 == 0
-                                or event_type in ("chat_done", "chat_error", "approval_request",
-                                                  "tool_start", "tool_done", "subagent_tool_call")
-                            ):
-                                if event_count <= 20 or event_type in (
-                                    "chat_done", "chat_error", "approval_request"
+                        line = line.strip()
+                        if not line:
+                            # 空行 = 事件边界
+                            if event_type:
+                                event_count += 1
+                                # 前 20 个事件详细记录；之后每 100 个事件摘要记录；
+                                # chat_done/chat_error/approval_request 始终记录
+                                if (
+                                    event_count <= 20
+                                    or event_count % 100 == 0
+                                    or event_type in ("chat_done", "chat_error", "approval_request",
+                                                      "tool_start", "tool_done", "subagent_tool_call")
                                 ):
-                                    logger.info(
-                                        "SSE 事件 #%d: type=%s data=%s",
-                                        event_count,
-                                        event_type,
-                                        event_data[:200] if event_data else "(空)",
+                                    if event_count <= 20 or event_type in (
+                                        "chat_done", "chat_error", "approval_request"
+                                    ):
+                                        logger.info(
+                                            "SSE 事件 #%d: type=%s data=%s",
+                                            event_count,
+                                            event_type,
+                                            event_data[:200] if event_data else "(空)",
+                                        )
+                                    else:
+                                        # 摘要：只记录事件类型和计数
+                                        logger.info(
+                                            "SSE 事件 #%d: type=%s (进度摘要)",
+                                            event_count,
+                                            event_type,
+                                        )
+
+                                # 处理 approval_request：自动批准，避免子 Agent
+                                # 执行 shell 命令时等待审批导致卡死
+                                if event_type == "approval_request":
+                                    await self._auto_approve(event_data)
+
+                                # 进度通知：将关键事件类型转换为进度文本
+                                if on_progress is not None:
+                                    progress_text = self._event_to_progress(
+                                        event_type, event_data
                                     )
-                                else:
-                                    # 摘要：只记录事件类型和计数
+                                    if progress_text:
+                                        try:
+                                            on_progress(progress_text)
+                                        except Exception as cb_err:
+                                            logger.debug("进度回调异常: %s", cb_err)
+
+                                result = _parse_sse_event(event_type, event_data)
+                                if result is not None:
+                                    sse_closed_prematurely = False
                                     logger.info(
-                                        "SSE 事件 #%d: type=%s (进度摘要)",
+                                        "收到 chat_done (事件 #%d)，返回回复 (%d 字符)",
                                         event_count,
-                                        event_type,
+                                        len(result),
                                     )
+                                    return result
+                            event_type = None
+                            event_data = ""
+                            continue
 
-                            # 处理 approval_request：自动批准，避免子 Agent
-                            # 执行 shell 命令时等待审批导致卡死
-                            if event_type == "approval_request":
-                                await self._auto_approve(event_data)
+                        # SSE 注释行（keepalive），以 : 开头
+                        if line.startswith(":"):
+                            continue
 
-                            # 进度通知：将关键事件类型转换为进度文本
-                            if on_progress is not None:
-                                progress_text = self._event_to_progress(
-                                    event_type, event_data
-                                )
-                                if progress_text:
-                                    try:
-                                        on_progress(progress_text)
-                                    except Exception:
-                                        pass  # 进度回调失败不影响主流程
+                        if line.startswith("event:"):
+                            event_type = line[6:].strip()
+                        elif line.startswith("data:"):
+                            # SSE 规范：多行 data 应以 \n 连接，而非覆盖
+                            chunk = line[5:].strip()
+                            event_data = f"{event_data}\n{chunk}" if event_data else chunk
+                except OpenHumanError:
+                    raise
+                except Exception as e:
+                    logger.error(
+                        "SSE 读取异常: %s: %s (已读 %d 行, %d 事件)",
+                        type(e).__name__, e, line_count, event_count,
+                    )
+                    raise OpenHumanError(
+                        f"SSE read error after {event_count} events: {e}"
+                    ) from e
 
-                            result = _parse_sse_event(event_type, event_data)
-                            if result is not None:
-                                sse_closed_prematurely = False
-                                logger.info(
-                                    "收到 chat_done (事件 #%d)，返回回复 (%d 字符)",
-                                    event_count,
-                                    len(result),
-                                )
-                                return result
-                        event_type = None
-                        event_data = ""
-                        continue
-
-                    # SSE 注释行（keepalive），以 : 开头
-                    if line.startswith(":"):
-                        continue
-
-                    if line.startswith("event:"):
-                        event_type = line[6:].strip()
-                    elif line.startswith("data:"):
-                        event_data = line[5:].strip()
-            except OpenHumanError:
-                raise
-            except Exception as e:
-                logger.error(
-                    "SSE 读取异常: %s: %s (已读 %d 行, %d 事件)",
-                    type(e).__name__, e, line_count, event_count,
-                )
-                raise OpenHumanError(
-                    f"SSE read error after {event_count} events: {e}"
-                ) from e
-
-        # SSE 流自然结束（未收到 chat_done）
-        logger.error(
-            "SSE 流提前关闭: 已读 %d 行, %d 事件, premature=%s",
-            line_count, event_count, sse_closed_prematurely,
-        )
-        raise OpenHumanError(
-            f"SSE stream closed without chat_done for thread {thread_id} "
-            f"(events={event_count}, lines={line_count})"
-        )
+            # SSE 流自然结束（未收到 chat_done）
+            logger.error(
+                "SSE 流提前关闭: 已读 %d 行, %d 事件, premature=%s",
+                line_count, event_count, sse_closed_prematurely,
+            )
+            raise OpenHumanError(
+                f"SSE stream closed without chat_done for thread {thread_id} "
+                f"(events={event_count}, lines={line_count})"
+            )
+        finally:
+            await sse_client.aclose()
 
     # ========== Agent 配置管理 ==========
     # 来源: openhuman::config
@@ -767,8 +930,9 @@ class OpenHumanAdapter:
         except OpenHumanError as e:
             logger.warning("更新 tools_agent 指令失败: %s", e)
 
-        # 7. 自动审批配置：将 shell/http_request/web_fetch 等工具加入 auto_approve 列表，
-        #    避免 headless 模式下子 Agent 执行 shell 命令时等待审批（审批会超时导致卡死）
+        # 7. 自动审批配置：仅放行只读/低风险工具，写/执行类工具必须保留人工审批。
+        #    shell/file_write/edit_file/http_request 等高危工具若自动审批，
+        #    被提示词注入后可直接命令执行或数据外带。
         try:
             await self._rpc_call(
                 "openhuman.config_update_autonomy_settings",
@@ -776,12 +940,10 @@ class OpenHumanAdapter:
                     "auto_approve": [
                         "file_read", "memory_search", "memory_list",
                         "get_time", "list_dir", "glob", "grep",
-                        "shell", "http_request", "web_fetch", "curl",
-                        "file_write", "edit_file",
                     ],
                 },
             )
-            logger.info("自动审批已配置: shell/http_request/web_fetch 等工具免审批")
+            logger.info("自动审批已配置: 仅只读工具免审批（shell/write 等高危工具保留人工审批）")
         except OpenHumanError as e:
             logger.warning("配置自动审批失败: %s", e)
 

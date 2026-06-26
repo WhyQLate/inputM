@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 
 # 尝试导入 pyperclip，不可用时给出明确提示
@@ -32,6 +33,10 @@ logger = logging.getLogger(__name__)
 # 长文本分段阈值与段间间隔
 _MAX_SEGMENT_LENGTH = 500
 _SEGMENT_INTERVAL_MS = 50
+
+# 控制字符消毒正则：移除 ASCII 控制字符（0x00-0x1F、0x7F），
+# 但保留 \t (0x09)、\n (0x0A)、\r (0x0D) 以维持正常排版。
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]")
 
 
 class TextInjector:
@@ -84,8 +89,11 @@ class TextInjector:
         if not text:
             return True
 
+        sanitized = self._sanitize_text(text)
+        self._audit_log(sanitized)
+
         try:
-            for index, segment in enumerate(self._split_text(text)):
+            for index, segment in enumerate(self._split_text(sanitized)):
                 if index > 0 and self._segment_interval_ms > 0:
                     # 同步等待段间间隔
                     time.sleep(self._segment_interval_ms / 1000.0)
@@ -95,6 +103,25 @@ class TextInjector:
         except Exception as e:  # noqa: BLE001 - 注入失败需向上层反馈
             logger.error("文本注入失败: %s", e)
             return False
+
+    @staticmethod
+    def _sanitize_text(text: str) -> str:
+        """移除文本中的控制字符，防止注入攻击。
+
+        保留常见排版字符（\\t、\\n、\\r），其余 ASCII 控制字符
+        （0x00-0x08、0x0B-0x0C、0x0E-0x1F、0x7F）一律剔除，
+        避免目标窗口将其解释为控制序列或终端转义。
+        """
+        return _CONTROL_CHARS_RE.sub("", text)
+
+    @staticmethod
+    def _audit_log(text: str) -> None:
+        """记录注入审计日志，便于事后追查异常注入行为。"""
+        preview = text[:50].replace("\n", "\\n").replace("\r", "\\r")
+        logger.info(
+            "文本注入审计: 长度=%d 摘要=%r 时间=%d",
+            len(text), preview, int(time.time()),
+        )
 
     async def inject_async(self, text: str) -> bool:
         """异步注入文本到当前焦点窗口。
@@ -115,8 +142,11 @@ class TextInjector:
         if not text:
             return True
 
+        sanitized = self._sanitize_text(text)
+        self._audit_log(sanitized)
+
         try:
-            for index, segment in enumerate(self._split_text(text)):
+            for index, segment in enumerate(self._split_text(sanitized)):
                 if index > 0 and self._segment_interval_ms > 0:
                     await asyncio.sleep(self._segment_interval_ms / 1000.0)
                 # 剪贴板写入与按键模拟为阻塞调用，丢到线程池执行

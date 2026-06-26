@@ -21,8 +21,10 @@
 from __future__ import annotations
 
 import logging
+import os
+import subprocess
 from dataclasses import dataclass
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 from evomap.adapters.llm_adapter import LLMAdapter, LLMError
 from evomap.adapters.file_memory import FileMemory
@@ -48,6 +50,7 @@ class Candidate:
 
 
 # 人格补正 prompt：用指定人格的语气重新表达用户输入
+# 使用 {style_hint} 占位符，由 _get_persona_prompt 动态填充
 _PERSONA_PROMPT = """你是一个智能输入法助手，拥有"{persona}"人格。请对下面的用户语音输入文本进行人格化补正，用{persona}的语气和口吻重新表达。
 
 用户输入（STT 识别原文）：
@@ -55,7 +58,7 @@ _PERSONA_PROMPT = """你是一个智能输入法助手，拥有"{persona}"人格
 
 要求：
 1. 保留原意，不要增删实质内容
-2. 使用{persona}的语气和口吻（如猫娘：句尾加"喵"、自称"人家"、语气可爱活泼）
+2. 使用{persona}的语气和口吻（{style_hint}）
 3. 自然流畅，不要过度夸张
 4. 直接返回补正后的文本，不要包含任何解释、引号或前缀
 
@@ -133,6 +136,7 @@ class CandidateGenerator:
         self._memory = memory
         self._config = config or InputMethodConfig()
         self._openhuman = openhuman
+        self._openhuman_process: asyncio.subprocess.Process | None = None
         # 共享桥接器：读取进化产物（人格补正覆盖、行为调优等）
         self._bridge = None
         try:
@@ -141,22 +145,63 @@ class CandidateGenerator:
         except Exception:
             pass
 
+    def switch_persona(self, persona_id: str) -> None:
+        """切换人格（更新配置中的 persona_id）。
+
+        Args:
+            persona_id: 人格 ID（如 "cat"、"business"）。
+        """
+        import os
+        os.environ["PERSONA_ID"] = persona_id
+        try:
+            info = self._config.get_persona_info(persona_id)
+            os.environ["PERSONA"] = info.get("name", persona_id)
+        except Exception:
+            pass
+        logger.info("已切换人格: %s", persona_id)
+
+    def _get_style_hint(self) -> str:
+        """获取当前人格的风格提示。"""
+        try:
+            info = self._config.get_persona_info()
+            return info.get("style_hint", "")
+        except Exception:
+            return ""
+
     def _get_persona_prompt(self, persona: str, user_text: str) -> str:
         """构建人格补正 prompt，合并进化覆盖。
 
         如果 SharedBridge 中有人格补正覆盖，将其追加到基础 prompt 后。
+        进化覆盖按人格 ID 隔离（cat 和 business 各自独立）。
         """
-        prompt = _PERSONA_PROMPT.format(persona=persona, user_text=user_text)
+        prompt = _PERSONA_PROMPT.format(
+            persona=persona,
+            user_text=user_text,
+            style_hint=self._get_style_hint(),
+        )
 
         # 追加进化覆盖（来自 Evolver 的 prompt_update Gene）
+        # 按人格 ID 隔离：cat 和 business 各自读取自己的进化产物
         if self._bridge is not None:
             try:
-                overrides = self._bridge.get_persona_overrides()
+                overrides = self._bridge.get_persona_overrides(
+                    persona_id=self._config.current_persona_id
+                )
                 if overrides:
                     prompt += "\n\n【进化指令（由 Evolver 自动生成）】\n"
                     prompt += "\n".join(overrides)
             except Exception:
                 pass
+
+        # 追加场景感知提示（来自前台窗口分析）
+        # 让 LLM 知道用户当前在哪个应用中，补正更贴合场景
+        try:
+            from inputmethod.agent.context_sensing import build_scene_hint_for_llm
+            scene_hint = build_scene_hint_for_llm()
+            if scene_hint:
+                prompt += "\n\n" + scene_hint
+        except Exception:
+            pass
 
         return prompt
 
@@ -255,6 +300,7 @@ class CandidateGenerator:
             prompt = _PERSONA_PROMPT.format(
                 persona=self._config.persona,
                 user_text=enriched_text,
+                style_hint=self._get_style_hint(),
             )
 
         # 流式调用 LLM
@@ -298,12 +344,16 @@ class CandidateGenerator:
                 intent_prompt, temperature=0.0, max_tokens=10
             )
             needs_action = intent_reply.strip().upper().startswith("YES")
+            logger.info(
+                "[OVERLAY] 意图判断: feedback=%r reply=%r needs_action=%s",
+                feedback[:50], intent_reply, needs_action,
+            )
         except Exception as e:
             logger.warning("操作意图判断失败: %s", e)
             return None
 
         if not needs_action:
-            logger.debug("意见不需要执行操作")
+            logger.info("[OVERLAY] 意见不需要执行操作，不唤起 OpenHuman")
             return None
 
         # 2. 先尝试 LLM function calling（快速路径）
@@ -347,14 +397,22 @@ class CandidateGenerator:
 
         # 3. 如果工具调用全部成功且 LLM 能处理，直接返回 LLM 结果
         if tool_failures == 0 and llm_result and not llm_cannot_handle:
+            logger.info("[OVERLAY] LLM 工具调用成功，不唤起 OpenHuman")
             return llm_result
 
         # 4. 工具不足/失败或 LLM 无法处理，尝试唤起 OpenHuman Agent
+        logger.info(
+            "[OVERLAY] 准备唤起 OpenHuman (tool_failures=%d, llm_cannot_handle=%s, has_llm_result=%s)",
+            tool_failures, llm_cannot_handle, bool(llm_result),
+        )
         if on_progress is not None:
             try:
+                # 特殊信号：通知 UI OpenHuman 被唤起，切换人格补正行为 → 按钮
+                logger.info("[OVERLAY] 发送 __openhuman_start__ 信号给 UI")
+                on_progress("__openhuman_start__")
                 on_progress("正在调用 OpenHuman…")
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("[OVERLAY] 发送 __openhuman_start__ 失败: %s", e)
         logger.info(
             "LLM 无法处理 (failures=%d, cannot=%s)，尝试唤起 OpenHuman Agent",
             tool_failures, llm_cannot_handle,
@@ -406,14 +464,14 @@ class CandidateGenerator:
         import time as _time
         thread_id = f"inputmethod_{session_id}_{int(_time.time())}"
 
-        # 3. 通过 OpenHuman Agent 执行操作（给足时间执行工具调用）
+        # 3. 通过 OpenHuman Agent 执行操作（不设超时，后台处理项模式下用户容忍长延迟）
         logger.info("调用 OpenHuman Agent (thread=%s): %s", thread_id, feedback[:50])
         try:
             result = await adapter.send_message(
                 thread_id=thread_id,
                 content=feedback,
                 agent_id=self._config.openhuman_agent_id or None,
-                timeout=300.0,  # 5 分钟，给 OpenHuman 足够时间执行工具
+                timeout=86400.0,  # 24 小时（实质不限制），用户通过桌宠头顶处理项跟踪进度
                 on_progress=on_progress,
             )
             if result and result.strip():
@@ -467,9 +525,11 @@ class CandidateGenerator:
             candidates = [
                 Path.home() / ".cargo" / "bin" / "openhuman.exe",
                 Path.home() / ".cargo" / "bin" / "openhuman",
-                Path(r"f:\untitled\evomap\openhuman\target\release\openhuman.exe"),
-                Path(r"f:\untitled\evomap\openhuman\target\debug\openhuman.exe"),
             ]
+            # 可选：通过环境变量 OPENHUMAN_BINARY 指定自定义路径
+            env_binary = os.environ.get("OPENHUMAN_BINARY")
+            if env_binary:
+                candidates.insert(0, Path(env_binary))
             for c in candidates:
                 if c.exists():
                     binary = str(c)
@@ -484,13 +544,15 @@ class CandidateGenerator:
 
         # 3. 启动 OpenHuman 服务（后台进程）
         logger.info("尝试自动启动 OpenHuman 服务: %s run", binary)
+        # CREATE_NO_WINDOW 定义在 subprocess 模块（非 asyncio.subprocess），
+        # 用 getattr 守卫，避免 Windows 上子进程弹出控制台黑窗。
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
             process = await asyncio.create_subprocess_exec(
                 binary, "run",
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
-                # Windows 下需要 CREATE_NO_WINDOW
-                creationflags=0x08000000 if hasattr(asyncio.subprocess, "CREATE_NO_WINDOW") else 0,
+                creationflags=creationflags,
             )
         except Exception as e:
             logger.warning("OpenHuman 服务启动失败: %s", e)
@@ -504,6 +566,7 @@ class CandidateGenerator:
                 try:
                     if await adapter.health_check():
                         self._openhuman = adapter
+                        self._openhuman_process = process  # 保存引用，退出时回收
                         logger.info("OpenHuman 服务已自动启动 (等待 %ds)", i + 1)
                         return adapter
                 except Exception:
@@ -511,12 +574,26 @@ class CandidateGenerator:
 
         # 启动超时，读取 stderr 日志
         logger.warning("OpenHuman 服务启动超时（20s）")
-        try:
-            process.terminate()
-        except Exception:
-            pass
+        await self._terminate_process(process)
 
         return None
+
+    @staticmethod
+    async def _terminate_process(process: asyncio.subprocess.Process) -> None:
+        """优雅终止子进程：terminate → wait(5s) → kill。"""
+        try:
+            process.terminate()
+        except ProcessLookupError:
+            return
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(process.wait(), timeout=5.0)
+        except asyncio.TimeoutError:
+            try:
+                process.kill()
+            except Exception:
+                pass
 
     @staticmethod
     async def _check_port(host: str, port: int) -> bool:

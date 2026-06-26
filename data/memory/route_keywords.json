@@ -34,16 +34,20 @@
     "http request"
   ],
   "llm_keywords": [
-    "一个多了意外的"
+    "一个多了意外的",
+    "小秘密",
+    "txt"
   ],
   "bad_keywords": [
+    "小秘密",
+    "txt",
     "一个多了意外的"
   ],
   "stats": {
-    "total_routes": 28,
-    "misroutes": 6,
-    "success_routes": 22,
+    "total_routes": 37,
+    "misroutes": 7,
+    "success_routes": 30,
     "keywords_removed": 0,
-    "evolved_at": "2026-06-21T08:47:29"
+    "evolved_at": "2026-06-26T19:39:53"
   }
 }

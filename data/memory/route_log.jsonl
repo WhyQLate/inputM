@@ -26,3 +26,12 @@
 {"timestamp": "2026-06-21T03:01:56", "session_id": "inputmethod_default", "message_preview": "脚本有误，请仔细检查", "route": "openhuman", "elapsed": 1052.53, "fallback_reason": ""}
 {"timestamp": "2026-06-21T08:09:56", "session_id": "inputmethod_default", "message_preview": "仍然报了4个错误，两个缺少），一个多了意外的），一个多了意外的}，检查一下", "route": "openhuman", "elapsed": 2697.23, "fallback_reason": "error:OpenHumanError"}
 {"timestamp": "2026-06-21T08:38:06", "session_id": "inputmethod_default", "message_preview": "========================================\n OpenHuman Performance Report\n=============================", "route": "openhuman", "elapsed": 25.48, "fallback_reason": ""}
+{"timestamp": "2026-06-25T08:15:40", "session_id": "inputmethod_default", "message_preview": "阅读一下桌面的【小秘密.txt】,返回它的地址和内容。", "route": "openhuman", "elapsed": 0.2, "fallback_reason": "error:OpenHumanError"}
+{"timestamp": "2026-06-25T09:49:58", "session_id": "inputmethod_default", "message_preview": "检查一下桌面的【小秘密.txt】，返回内容及地址。", "route": "openhuman", "elapsed": 114.29, "fallback_reason": ""}
+{"timestamp": "2026-06-25T09:52:11", "session_id": "inputmethod_default", "message_preview": "检查一下，桌面的地址是【D:\\Users\\Desktop】，为什么会出现这个问题？", "route": "openhuman", "elapsed": 72.55, "fallback_reason": ""}
+{"timestamp": "2026-06-25T09:53:42", "session_id": "inputmethod_default", "message_preview": "记住我的桌面地址。", "route": "openhuman", "elapsed": 11.59, "fallback_reason": ""}
+{"timestamp": "2026-06-25T09:56:54", "session_id": "inputmethod_default", "message_preview": "我的桌面地址在哪？", "route": "openhuman", "elapsed": 1.53, "fallback_reason": ""}
+{"timestamp": "2026-06-25T23:09:37", "session_id": "inputmethod_default", "message_preview": "你 看 一 下 记 忆 里 桌 面 是 哪 个 地 址", "route": "openhuman", "elapsed": 8.44, "fallback_reason": ""}
+{"timestamp": "2026-06-25T23:11:52", "session_id": "inputmethod_default", "message_preview": "那 你 再 看 一 下 桌 面 上 的 小 秘 密 点 txt 文 件 里 面 有 多 少 钱", "route": "openhuman", "elapsed": 110.38, "fallback_reason": ""}
+{"timestamp": "2026-06-25T23:20:28", "session_id": "inputmethod_default", "message_preview": "检查一下记忆里的桌面地址", "route": "openhuman", "elapsed": 57.27, "fallback_reason": ""}
+{"timestamp": "2026-06-26T19:13:52", "session_id": "inputmethod_default", "message_preview": "你可以看下记忆里桌面是在哪", "route": "openhuman", "elapsed": 2.76, "fallback_reason": ""}

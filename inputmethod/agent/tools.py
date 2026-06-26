@@ -32,26 +32,6 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
         },
     },
-    {
-        "type": "function",
-        "function": {
-            "name": "web_search",
-            "description": (
-                "搜索网络获取实时信息。"
-                "当需要查询最新资讯、天气、新闻等外部信息时调用。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "搜索关键词",
-                    },
-                },
-                "required": ["query"],
-            },
-        },
-    },
 ]
 
 
@@ -110,13 +90,6 @@ def _get_current_date() -> str:
     )
 
 
-def _web_search(query: str) -> str:
-    """网络搜索（简化版：返回提示，实际搜索需要外部 API）。"""
-    # TODO: 可接入搜索 API（如 Bing、Google Custom Search）
-    # 当前返回提示，让 LLM 知道搜索功能暂不可用
-    return f"网络搜索功能暂未配置。搜索关键词: {query}。请基于已有知识回答。"
-
-
 def execute_tool(name: str, args: dict[str, Any]) -> str:
     """执行工具调用，返回结果字符串。
 
@@ -129,8 +102,6 @@ def execute_tool(name: str, args: dict[str, Any]) -> str:
     """
     if name == "get_current_date":
         return _get_current_date()
-    elif name == "web_search":
-        return _web_search(args.get("query", ""))
     else:
         return f"未知工具: {name}"
 

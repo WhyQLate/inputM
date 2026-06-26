@@ -200,10 +200,42 @@ class CLITerminal(QWidget):
         normalized_role = role if role in _ROLE_PREFIX else "system"
         self._history.append((normalized_role, text))
 
+        self._append_html(normalized_role, text)
+        self._history_view.ensureCursorVisible()
+
+    def update_last_progress(self, tag: str, text: str) -> None:
+        """流式更新进度：复用最后一条同 tag 的 system 消息，避免刷屏。
+
+        如果最后一条消息的 tag 与给定 tag 相同，则原地更新文本；
+        否则追加一条新的 system 消息。tag 存储在 history 元组中。
+
+        Args:
+            tag: 进度标签（如 "openhuman_progress"），用于识别是否复用。
+            text: 进度文本。
+        """
+        if self._history and self._history[-1][0] == tag:
+            # 原地更新：替换最后一条消息的文本
+            self._history[-1] = (tag, text)
+            # 重建整个历史视图（简单可靠，进度消息不长）
+            self._history_view.clear()
+            for role, content in self._history:
+                if role in _ROLE_PREFIX:
+                    self._append_html(role, content)
+                else:
+                    # tag 类型的进度消息，用 system 颜色显示
+                    self._append_html("system", content)
+        else:
+            # 追加新进度消息（用 tag 作为 role 标记）
+            self._history.append((tag, text))
+            self._append_html("system", text)
+        self._history_view.ensureCursorVisible()
+
+    def _append_html(self, role: str, text: str) -> None:
+        """将一条消息以 HTML 形式追加到历史视图。"""
+        normalized_role = role if role in _ROLE_PREFIX else "system"
         prefix = _ROLE_PREFIX[normalized_role]
         color = _ROLE_COLOR[normalized_role]
 
-        # 使用 HTML 渲染以支持颜色区分；多行文本用 <br> 拼接
         escaped_lines = [_escape_html(line) for line in text.splitlines() or [""]]
         escaped_text = "<br>".join(escaped_lines)
 
@@ -213,10 +245,8 @@ class CLITerminal(QWidget):
             f'<div><span style="color:{color};"><b>{_escape_html(prefix)}</b>'
             f'{escaped_text}</span></div>'
         )
-        # 末尾追加空行分隔
         cursor.insertText("\n")
         self._history_view.setTextCursor(cursor)
-        self._history_view.ensureCursorVisible()
 
     def get_last_reply(self) -> str:
         """返回最后一条助手回复文本。

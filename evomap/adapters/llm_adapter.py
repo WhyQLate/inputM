@@ -218,7 +218,9 @@ class LLMAdapter:
             payload["tool_choice"] = tool_choice or "auto"
 
         try:
-            resp = await client.post("/chat/completions", json=payload)
+            resp = await client.post(
+                "/chat/completions", json=payload, timeout=self._timeout
+            )
 
             if resp.status_code != 200:
                 error_text = resp.text[:500]
@@ -264,7 +266,7 @@ class LLMAdapter:
 
         try:
             async with client.stream(
-                "POST", "/chat/completions", json=payload
+                "POST", "/chat/completions", json=payload, timeout=self._timeout
             ) as resp:
                 if resp.status_code != 200:
                     error_text = await resp.aread()

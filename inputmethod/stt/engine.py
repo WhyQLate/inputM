@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import logging
 import tempfile
+import threading
 import wave
 from abc import ABC, abstractmethod
+from importlib.util import find_spec
 from pathlib import Path
 
 from inputmethod.config import InputMethodConfig
@@ -68,12 +70,9 @@ except ImportError:
     _HAS_FASTER_WHISPER = False
 
 # 可选依赖：FunASR
-try:
-    from funasr import AutoModel as _FunASRModel
-    _HAS_FUNASR = True
-except ImportError:
-    _FunASRModel = None  # type: ignore[assignment]
-    _HAS_FUNASR = False
+# 仅用 find_spec 探测是否安装，真正的 import 延迟到 _ensure_model() 内，
+# 避免模块加载阶段即拉起 funasr（及其重型依赖 torch）。
+_HAS_FUNASR = find_spec("funasr") is not None
 
 
 class STTEngine(ABC):
@@ -81,6 +80,9 @@ class STTEngine(ABC):
 
     子类需实现录音控制与文本识别方法。
     典型流程: start_recording() → stop_recording() → recognize()
+
+    流式识别（可选）：子类可覆盖 recognize_partial() 实现增量识别，
+    用于实时转写场景。默认实现返回空字符串（不支持流式）。
     """
 
     @abstractmethod
@@ -101,6 +103,47 @@ class STTEngine(ABC):
         默认空实现，子类按需覆盖。
         """
         pass
+
+    def supports_streaming(self) -> bool:
+        """是否支持流式识别（实时转写）。
+
+        子类如覆盖 recognize_partial() 应返回 True。
+        默认 False。
+        """
+        return False
+
+    def recognize_partial(self, audio_buffer) -> str:
+        """对已录制的音频缓冲做部分识别（用于实时转写）。
+
+        在录音过程中被定时调用，返回当前已识别的文本。
+        子类可基于 buffer snapshot 做增量识别或全量重新识别。
+
+        Args:
+            audio_buffer: 已录制的音频数据（int16 numpy array 或 bytes）。
+
+        Returns:
+            部分识别的文本。不支持流式时返回空字符串。
+        """
+        return ""
+
+    def get_recording_snapshot(self):
+        """获取当前录音 buffer 的快照（用于实时转写部分识别）。
+
+        在录音过程中调用，返回当前已采集的音频数据。
+        录音未开始或已停止时返回空数组。
+
+        默认实现访问 self._capture（AudioCapture 实例）。
+        子类如使用不同的录音方式需覆盖此方法。
+        """
+        capture = getattr(self, "_capture", None)
+        if capture is None:
+            import numpy as np
+            return np.array([], dtype=np.int16)
+        # AudioCapture.get_buffer_snapshot 是线程安全的
+        if hasattr(capture, "get_buffer_snapshot"):
+            return capture.get_buffer_snapshot()
+        import numpy as np
+        return np.array([], dtype=np.int16)
 
 
 class WhisperSTTEngine(STTEngine):
@@ -206,7 +249,18 @@ class FunASRSTTEngine(STTEngine):
         self._model = None
         self._capture = None
         self._audio = None  # int16 numpy array
-        self._model_lock = __import__("threading").Lock()  # 保护模型加载，避免重复加载
+        self._model_lock = threading.Lock()  # 保护模型加载，避免重复加载
+
+    # 方言 → FunASR 模型 ID 映射
+    # 普通话使用 paraformer-zh（seaco_paraformer），方言使用对应的方言模型
+    _DIALECT_MODEL_MAP = {
+        "mandarin": "iic/speech_seaco_paraformer_large_asr_nat-zh-cn-16k-common-vocab8404-pytorch",
+        "cantonese": "iic/speech_seaco_paraformer_large_asr_cantonese-chs-16k-common-vocab8404-pytorch",
+        "sichuan": "iic/speech_seaco_paraformer_large_asr_zh-cn-sichuan-16k-common-vocab8404-pytorch",
+        "shanghai": "iic/speech_seaco_paraformer_large_asr_zh-cn-shanghai-16k-common-vocab8404-pytorch",
+        "minnan": "iic/speech_seaco_paraformer_large_asr_zh-cn-minnan-16k-common-vocab8404-pytorch",
+        "hakka": "iic/speech_seaco_paraformer_large_asr_zh-cn-hakka-16k-common-vocab8404-pytorch",
+    }
 
     def _ensure_model(self):
         """延迟加载 FunASR 模型（线程安全）。
@@ -216,11 +270,20 @@ class FunASRSTTEngine(STTEngine):
         （如"端午节快乐"被识别成"端午节快乐。端午节快乐。"）。
         保留 punc_model 用于标点恢复。
 
+        方言支持：通过 stt_dialect 配置项加载对应方言模型，
+        普通话（mandarin）使用 paraformer-zh，其他方言使用专用模型。
+
         线程安全：如果预加载（preload）正在进行，recognize() 调用会在此等待，
         预加载完成后直接返回已加载的模型，避免重复加载两个模型实例。
         """
         with self._model_lock:
             if self._model is None:
+                import os
+                from pathlib import Path
+
+                # 延迟导入 funasr，避免模块加载阶段即拉起重型依赖
+                from funasr import AutoModel as _FunASRModel
+
                 model_name = self._config.stt_model or "paraformer-zh"
                 # FunASR 默认模型映射：如果 stt_model 是 whisper 的模型名，映射到 FunASR
                 whisper_to_funasr = {
@@ -233,18 +296,51 @@ class FunASRSTTEngine(STTEngine):
                 if model_name in whisper_to_funasr:
                     model_name = whisper_to_funasr[model_name]
 
-                logger.info("加载 FunASR 模型: %s (device=%s)", model_name, self._config.stt_device)
+                # 方言模型覆盖：非 mandarin 方言时，覆盖 model_name 和 local_model_map
+                dialect = getattr(self._config, "stt_dialect", "mandarin").lower()
+                dialect_model_id = self._DIALECT_MODEL_MAP.get(dialect)
+                if dialect != "mandarin" and dialect_model_id:
+                    logger.info("启用方言识别: %s → %s", dialect, dialect_model_id)
+                    model_name = dialect_model_id
+                    local_model_map = {dialect_model_id: dialect_model_id}
+                else:
+                    # 普通话：paraformer-zh 别名对应的完整模型 ID
+                    local_model_map = {
+                        "paraformer-zh": self._DIALECT_MODEL_MAP["mandarin"],
+                    }
 
-                # 构建模型参数
-                # 不启用 VAD（短音频重复分段）和 punc（加载慢约6s，输入法场景标点非必须）
+                logger.info("加载 FunASR 模型: %s (device=%s, dialect=%s)",
+                            model_name, self._config.stt_device, dialect)
+
                 model_kwargs = {
-                    "model": model_name,
                     "disable_update": True,  # 跳过更新检查，加速加载
                 }
-                # 设备设置
-                device = self._config.stt_device
-                if device and device != "auto":
-                    model_kwargs["device"] = device
+
+                # 尝试找到本地缓存的模型路径
+                local_path = None
+                if model_name in local_model_map:
+                    cache_dir = Path(
+                        os.environ.get("MODELSCOPE_CACHE",
+                                       str(Path.home() / ".cache" / "modelscope" / "hub" / "models"))
+                    )
+                    local_model_dir = cache_dir / local_model_map[model_name]
+                    if local_model_dir.exists():
+                        local_path = str(local_model_dir)
+                        logger.info("使用本地缓存的 FunASR 模型: %s", local_path)
+
+                if local_path:
+                    # 使用本地路径，完全避免联网
+                    model_kwargs["model"] = local_path
+                    # 设备设置
+                    device = self._config.stt_device
+                    if device and device != "auto":
+                        model_kwargs["device"] = device
+                else:
+                    # 回退到在线下载
+                    model_kwargs["model"] = model_name
+                    device = self._config.stt_device
+                    if device and device != "auto":
+                        model_kwargs["device"] = device
 
                 self._model = _FunASRModel(**model_kwargs)
             return self._model
@@ -320,6 +416,65 @@ class FunASRSTTEngine(STTEngine):
             return ""
         finally:
             # 清理临时文件
+            if tmp_path and Path(tmp_path).exists():
+                try:
+                    Path(tmp_path).unlink()
+                except Exception:
+                    pass
+
+    def supports_streaming(self) -> bool:
+        """FunASR 支持伪流式（基于 buffer snapshot 重新识别）。"""
+        return True
+
+    def recognize_partial(self, audio_buffer) -> str:
+        """对已录制的音频缓冲做部分识别（伪流式）。
+
+        FunASR 没有真正的流式接口，这里通过将当前 buffer 写入临时 WAV
+        再调用 generate 实现伪流式。每次调用都是全量识别，性能开销较大，
+        建议调用方控制频率（如每 1.5 秒一次）。
+
+        Args:
+            audio_buffer: int16 numpy array，已录制的音频数据。
+
+        Returns:
+            部分识别的文本。失败时返回空字符串。
+        """
+        if audio_buffer is None or len(audio_buffer) == 0:
+            return ""
+
+        # 短音频跳过（少于 0.5 秒不识别）
+        if len(audio_buffer) < 8000:
+            return ""
+
+        import numpy as np
+
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                suffix=".wav", delete=False, dir=str(Path(tempfile.gettempdir()))
+            ) as f:
+                tmp_path = f.name
+
+            with wave.open(tmp_path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(audio_buffer.tobytes())
+
+            model = self._ensure_model()
+            result = model.generate(
+                input=tmp_path,
+                batch_size_s=300,
+            )
+            text = ""
+            if result and len(result) > 0:
+                text = result[0].get("text", "").strip()
+            text = _dedup_repeated_sentences(text)
+            return text
+        except Exception as e:
+            logger.debug("FunASR 部分识别失败: %s", e)
+            return ""
+        finally:
             if tmp_path and Path(tmp_path).exists():
                 try:
                     Path(tmp_path).unlink()

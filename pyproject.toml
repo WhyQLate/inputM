@@ -5,37 +5,51 @@ description = "AI 输入法 Agent — 输入法即 Agent，语音输入 + AI 补
 requires-python = ">=3.12"
 license = { text = "AGPL-3.0" }
 dependencies = [
-    "httpx>=0.27",
-    "python-dotenv>=1.0",
+    "httpx>=0.27,<0.29",
+    "python-dotenv>=1.0,<2.0",
 ]
 
 [project.optional-dependencies]
 stt = [
-    "funasr>=1.3",
-    "torch>=2.0",
-    "torchaudio>=2.0",
-    "numpy>=1.26",
-    "pyaudio>=0.2",
-    "modelscope>=1.10",
-    "kaldiio>=1.1",
+    "funasr>=1.3,<2.0",
+    "torch>=2.0,<3.0",
+    "torchaudio>=2.0,<3.0",
+    "numpy>=1.26,<3.0",
+    "pyaudio>=0.2,<1.0",
+    "modelscope>=1.10,<2.0",
+    "kaldiio>=1.1,<2.0",
 ]
 stt-whisper = [
-    "faster-whisper>=1.0",
-    "numpy>=1.26",
-    "pyaudio>=0.2",
+    "faster-whisper>=1.0,<2.0",
+    "numpy>=1.26,<3.0",
+    "pyaudio>=0.2,<1.0",
 ]
 ui = [
-    "PyQt6>=6.6",
+    "PyQt6>=6.6,<7.0",
 ]
 input = [
-    "pyperclip>=1.8",
-    "keyboard>=0.13",
+    "pyperclip>=1.8,<2.0",
+    "keyboard>=0.13,<1.0",
 ]
 all = [
-    "PyQt6>=6.6",
-    "faster-whisper>=1.0",
-    "pyperclip>=1.8",
-    "keyboard>=0.13",
-    "pyaudio>=0.2",
-    "numpy>=1.26",
+    "PyQt6>=6.6,<7.0",
+    "funasr>=1.3,<2.0",
+    "torch>=2.0,<3.0",
+    "torchaudio>=2.0,<3.0",
+    "modelscope>=1.10,<2.0",
+    "kaldiio>=1.1,<2.0",
+    "faster-whisper>=1.0,<2.0",
+    "pyperclip>=1.8,<2.0",
+    "keyboard>=0.13,<1.0",
+    "pyaudio>=0.2,<1.0",
+    "numpy>=1.26,<3.0",
 ]
+dev = [
+    "pytest>=8,<9",
+    "pytest-asyncio>=0.23,<1.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["."]

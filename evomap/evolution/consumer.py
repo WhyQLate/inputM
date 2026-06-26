@@ -30,7 +30,13 @@ logger = logging.getLogger(__name__)
 _DEFAULT_SKILLS_DIR = Path("data/skills")
 
 # 进化 prompt 累积文件：记录所有已应用的 prompt_update 内容
-_EVOLVED_PROMPT_FILE = Path("data/memory/evolved_prompt.md")
+# 按人格 ID 区分（cat / business 等），实现人格间进化产物隔离
+_EVOLVED_PROMPT_DIR = Path("data/memory")
+
+
+def _get_evolved_prompt_file(persona_id: str = "cat") -> Path:
+    """获取指定人格的进化 prompt 文件路径。"""
+    return _EVOLVED_PROMPT_DIR / f"evolved_prompt_{persona_id}.md"
 
 
 class EvolutionConsumer:
@@ -53,7 +59,11 @@ class EvolutionConsumer:
     ):
         self.oh = oh
         self._skills_dir = Path(skills_dir) if skills_dir else _DEFAULT_SKILLS_DIR
+        # 当前人格 ID（默认 cat）
+        self._persona_id = "cat"
         # 已应用的进化 prompt（从文件恢复，避免重启丢失）
+        # 按人格 ID 隔离：cat 和 business 各自独立
+        self._evolved_prompts: dict[str, str] = {}
         self._evolved_prompt = self._load_evolved_prompt()
         # 共享桥接器：让 inputmethod 也能读取进化产物
         if shared_bridge is not None:
@@ -64,6 +74,12 @@ class EvolutionConsumer:
                 self._bridge = SharedBridge(oh)
             except Exception:
                 self._bridge = None
+
+    def set_persona(self, persona_id: str) -> None:
+        """切换当前人格 ID，后续进化产物将写入对应人格的文件。"""
+        self._persona_id = persona_id
+        self._evolved_prompt = self._load_evolved_prompt()
+        logger.info("EvolutionConsumer 切换人格: %s", persona_id)
 
     async def consume_genes(self, genes: list[dict]) -> dict:
         """处理一批进化 Gene。
@@ -122,10 +138,13 @@ class EvolutionConsumer:
         self._save_evolved_prompt()
 
         # 同步到 SharedBridge（让 inputmethod 候选生成器也能读取）
+        # 按人格 ID 隔离
         if self._bridge is not None:
             try:
                 self._bridge.apply_persona_override(
-                    prompt=prompt, gene_id=gene.get("id", "")
+                    prompt=prompt,
+                    gene_id=gene.get("id", ""),
+                    persona_id=self._persona_id,
                 )
             except Exception as e:
                 logger.debug("写入 SharedBridge 失败: %s", e)
@@ -320,21 +339,26 @@ class EvolutionConsumer:
     # ========== 进化 prompt 持久化 ==========
 
     def _load_evolved_prompt(self) -> str:
-        """从文件恢复已应用的进化 prompt。"""
+        """从文件恢复已应用的进化 prompt（按当前人格 ID）。"""
         try:
-            if _EVOLVED_PROMPT_FILE.exists():
-                return _EVOLVED_PROMPT_FILE.read_text(encoding="utf-8")
+            prompt_file = _get_evolved_prompt_file(self._persona_id)
+            if prompt_file.exists():
+                content = prompt_file.read_text(encoding="utf-8")
+                self._evolved_prompts[self._persona_id] = content
+                return content
         except Exception as e:
-            logger.debug("加载进化 prompt 失败: %s", e)
+            logger.debug("加载进化 prompt 失败 (persona=%s): %s", self._persona_id, e)
         return ""
 
     def _save_evolved_prompt(self) -> None:
-        """保存进化 prompt 到文件。"""
+        """保存进化 prompt 到文件（按当前人格 ID）。"""
         try:
-            _EVOLVED_PROMPT_FILE.parent.mkdir(parents=True, exist_ok=True)
-            _EVOLVED_PROMPT_FILE.write_text(self._evolved_prompt, encoding="utf-8")
+            prompt_file = _get_evolved_prompt_file(self._persona_id)
+            prompt_file.parent.mkdir(parents=True, exist_ok=True)
+            prompt_file.write_text(self._evolved_prompt, encoding="utf-8")
+            self._evolved_prompts[self._persona_id] = self._evolved_prompt
         except Exception as e:
-            logger.warning("保存进化 prompt 失败: %s", e)
+            logger.warning("保存进化 prompt 失败 (persona=%s): %s", self._persona_id, e)
 
     # ========== 辅助方法 ==========
 

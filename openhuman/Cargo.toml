@@ -281,6 +281,19 @@ e2e-test-support = []
 [patch.crates-io]
 whisper-rs-sys = { git = "https://github.com/tinyhumansai/whisper-rs-sys.git", branch = "main" }
 
+# Avoid rustc OOM when compiling the large openhuman crate on low-memory
+# machines (7 GB RAM). Two levers:
+# 1. codegen-units = 256: split code generation into smaller units so each
+#    unit uses less memory during the codegen phase.
+# 2. debug = 0: disable debug info for this crate only. Full debug info
+#    (default in dev) requires tracking source locations for every type,
+#    variable, and expression, which significantly increases peak memory
+#    during type checking. Disabling it is the single biggest memory win.
+#    Dependencies keep full debug info for debugging into their code.
+[profile.dev.package.openhuman]
+codegen-units = 256
+debug = 0
+
 # Emit just enough DWARF in release builds for Sentry to symbolicate Rust
 # panics + render surrounding source lines. `line-tables-only` keeps the
 # binary small (only file+line tables, no full type info) while still

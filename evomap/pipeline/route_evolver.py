@@ -8,6 +8,8 @@ Evolver（Node.js）通过 MEMORY_DIR 也能读取这些文件，进一步进化
 """
 import json
 import logging
+import re
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -105,7 +107,7 @@ class RouteEvolver:
             "misroutes": len(misroutes),
             "success_routes": len(success_routes),
             "keywords_removed": original_count - len(config["openhuman_keywords"]),
-            "evolved_at": __import__("time").strftime("%Y-%m-%dT%H:%M:%S"),
+            "evolved_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
 
         self._save_config(config)
@@ -125,7 +127,6 @@ class RouteEvolver:
         for entry in misroutes:
             msg = entry.get("message_preview", "").lower()
             # 简单分词：按空格和标点分割
-            import re
             words = re.findall(r"[\w\u4e00-\u9fff]+", msg)
             for word in words:
                 if len(word) >= 2:
@@ -145,7 +146,11 @@ class RouteEvolver:
         return config.get("llm_keywords", [])
 
     def _read_log(self) -> list[dict]:
-        """读取路由日志。"""
+        """读取路由日志，并对每条记录做字段校验。
+
+        投毒防护：仅保留结构合法的条目，过滤掉被篡改或异常的记录，
+        防止恶意日志影响路由关键词进化。
+        """
         if not self._log_path.exists():
             return []
         entries = []
@@ -156,12 +161,39 @@ class RouteEvolver:
                     if not line:
                         continue
                     try:
-                        entries.append(json.loads(line))
+                        entry = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if self._validate_entry(entry):
+                        entries.append(entry)
         except Exception as e:
             logger.warning("读取路由日志失败: %s", e)
         return entries
+
+    @staticmethod
+    def _validate_entry(entry) -> bool:
+        """校验单条路由日志的字段类型与取值。
+
+        必须为 dict，且包含合法的 route 字段；可选字段需类型匹配。
+        不合法的条目会被丢弃，避免污染进化结果。
+        """
+        if not isinstance(entry, dict):
+            return False
+        route = entry.get("route")
+        if route not in ("llm", "openhuman"):
+            return False
+        # 可选字段类型校验
+        if "message_preview" in entry and not isinstance(
+            entry["message_preview"], str
+        ):
+            return False
+        if "fallback_reason" in entry and not isinstance(
+            entry["fallback_reason"], str
+        ):
+            return False
+        if "elapsed" in entry and not isinstance(entry["elapsed"], (int, float)):
+            return False
+        return True
 
     def _load_config(self) -> dict:
         """加载关键词配置，不存在则返回默认配置。"""

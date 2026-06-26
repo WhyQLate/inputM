@@ -46,9 +46,13 @@ def _acquire_singleton_lock():
         _SINGLETON_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(_SINGLETON_LOCK_PATH), os.O_CREAT | os.O_RDWR, 0o644)
         # 写入当前 PID 用于诊断（锁本身由 OS 保证互斥，不依赖 PID 检测）
+        # 注意：os.ftruncate 在 Python 3.12 Windows 上不存在（3.13 才加入），
+        # 用 hasattr 守卫避免 AttributeError 逃逸到外层 except 导致锁获取失败。
         try:
-            os.write(fd, f"{os.getpid()}\n".encode())
-            os.ftruncate(fd, len(f"{os.getpid()}\n"))
+            pid_bytes = f"{os.getpid()}\n".encode()
+            os.write(fd, pid_bytes)
+            if hasattr(os, "ftruncate"):
+                os.ftruncate(fd, len(pid_bytes))
         except OSError:
             pass
         # 非阻塞独占锁
@@ -108,6 +112,10 @@ class _AsyncSignalRelay:
             clear_extra_candidates = pyqtSignal() # 清除除第一个外的候选
             op_result_ready = pyqtSignal(str, str)
             pet_state_changed = pyqtSignal(str)
+            task_completed = pyqtSignal(int, str)  # TaskOverlay item_id, 结果文本
+            openhuman_started = pyqtSignal(object)  # OpenHuman 被唤起，携带 _StreamingContext
+            openhuman_progress = pyqtSignal(str, str)  # 来源标签, 进度文本（流式记录到 CLI）
+            cli_status_ready = pyqtSignal(str)  # CLI 初始状态文本（异步获取后追加）
 
         self._relay = _Relay()
         self.cli_reply_ready = self._relay.cli_reply_ready
@@ -117,6 +125,10 @@ class _AsyncSignalRelay:
         self.clear_extra_candidates = self._relay.clear_extra_candidates
         self.op_result_ready = self._relay.op_result_ready
         self.pet_state_changed = self._relay.pet_state_changed
+        self.task_completed = self._relay.task_completed
+        self.openhuman_started = self._relay.openhuman_started
+        self.openhuman_progress = self._relay.openhuman_progress
+        self.cli_status_ready = self._relay.cli_status_ready
 
 
 class AsyncLoopThread:
@@ -142,11 +154,28 @@ class AsyncLoopThread:
         self._loop.run_forever()
 
     def stop(self):
-        """停止事件循环线程。"""
+        """停止事件循环线程，并清理协程与执行器。"""
         if self._loop and self._loop.is_running():
             self._loop.call_soon_threadsafe(self._loop.stop)
         if self._thread:
             self._thread.join(timeout=3.0)
+            if self._thread.is_alive():
+                logger.warning(
+                    "AsyncLoopThread 3 秒内未退出，可能存在未决协程泄漏"
+                )
+        # 关闭事件循环前清理异步生成器与默认执行器
+        if self._loop and not self._loop.is_closed():
+            try:
+                self._loop.run_until_complete(self._loop.shutdown_asyncgens())
+            except Exception as e:
+                logger.warning("shutdown_asyncgens 失败: %s", e)
+            try:
+                self._loop.run_until_complete(
+                    self._loop.shutdown_default_executor()
+                )
+            except Exception as e:
+                logger.warning("shutdown_default_executor 失败: %s", e)
+            self._loop.close()
 
     def run_coroutine(self, coro):
         """从 UI 线程提交协程到异步线程执行。
@@ -185,8 +214,29 @@ class _DummyOpenHuman:
     async def send_message(self, *args, **kwargs):
         raise RuntimeError("OpenHuman not available")
 
+    async def _rpc_call(self, *args, **kwargs):
+        """静默失败的 RPC 占位，避免 EvolutionConsumer 调用时抛 AttributeError。"""
+        return None
+
     async def close(self):
         pass
+
+
+class _StreamingContext:
+    """单次流式生成的隔离上下文。
+
+    每次语音输入/意见反馈/快速输入都创建独立的 context，
+    隔离 original_text / correction / task_id，避免多个并发流式
+    互相覆盖（例如 OpenHuman 后台处理时用户发起新语音输入）。
+    """
+
+    __slots__ = ("original_text", "correction", "task_id", "feedback")
+
+    def __init__(self) -> None:
+        self.original_text: str = ""
+        self.correction: str = ""
+        self.task_id: int | None = None  # TaskOverlay 处理项 ID（OpenHuman 唤起时设置）
+        self.feedback: str | None = None  # 意见反馈模式下的意见文本
 
 
 class InputMethodApp:
@@ -207,6 +257,9 @@ class InputMethodApp:
 
         # 子模块实例（延迟初始化）
         self._stt_engine = None
+        # 实时转写：录音过程中的部分识别定时器和 task_overlay 任务 ID
+        self._stt_streaming_timer = None
+        self._stt_streaming_task_id: int | None = None
         self._llm = None  # LLMAdapter
         self._memory = None  # FileMemory
         self._candidate_gen = None
@@ -215,6 +268,7 @@ class InputMethodApp:
         self._hotkey_mgr = None
         self._openhuman = None       # OpenHuman 智能体适配器
         self._evolution_mgr = None   # Evolver 自进化管理器
+        self._evolution_consumer = None  # 进化产物消费者（供人格切换）
         self._route_evolver = None   # 路由进化器（纯 Python）
         self._route_evolve_task = None  # 路由进化后台任务
 
@@ -238,6 +292,14 @@ class InputMethodApp:
         # 人格补正上下文：用于意见反馈模式
         self._last_original_text: str = ""       # 上次语音输入的原话
         self._last_correction: str = ""          # 上次生成的人格补正文本
+        # 当前流式生成的隔离上下文（每次流式开始时创建）。
+        # _on_candidate_progress 检测到 __openhuman_start__ 时，
+        # 通过 openhuman_started 信号携带此对象到 UI 线程。
+        self._current_streaming_ctx: _StreamingContext | None = None
+        # OpenHuman 思考增量缓冲区：累积 thinking_delta 片段，避免只显示最后几个字符
+        self._oh_thinking_buffer: str = ""
+        # 当前思考缓冲区对应的子 Agent 前缀，前缀变化时重置缓冲区
+        self._oh_thinking_key: str = ""
 
     def run(self):
         """启动应用，进入主事件循环。"""
@@ -296,17 +358,21 @@ class InputMethodApp:
 
     # ========== 异步模块初始化 ==========
 
-    async def _init_async_modules(self):
-        """初始化所有异步子模块（在异步线程中执行）。"""
-        # STT 引擎（支持 funasr / whisper，自动检测）
+    async def _rebuild_stt_engine(self) -> None:
+        """（重新）创建 STT 引擎并后台预加载模型。
+
+        在 _init_async_modules 与 /dialect 命令切换方言后调用，
+        避免 _stt_engine 长时间为 None 导致录音被拒。
+        """
         try:
             from inputmethod.stt.engine import create_stt_engine
             self._stt_engine = create_stt_engine(self._config)
             engine_type = type(self._stt_engine).__name__
             logger.info(
-                "STT 引擎已初始化（%s, model=%s）",
+                "STT 引擎已初始化（%s, model=%s, dialect=%s）",
                 engine_type,
                 self._config.stt_model,
+                self._config.stt_dialect,
             )
             # 后台预加载模型，避免首次录音卡顿（FunASR 首次加载约 50 秒）
             import threading
@@ -319,6 +385,10 @@ class InputMethodApp:
             threading.Thread(target=_preload_stt, daemon=True, name="stt-preload").start()
         except Exception as e:
             logger.warning("STT 引擎不可用: %s（%s），语音输入功能降级", type(e).__name__, e)
+
+    async def _init_async_modules(self):
+        """初始化所有异步子模块（在异步线程中执行）。"""
+        await self._rebuild_stt_engine()
 
         # LLM 适配器
         llm_available = False
@@ -438,6 +508,7 @@ class InputMethodApp:
                     oh=consumer_oh or _DummyOpenHuman(),
                     skills_dir="data/skills",
                 )
+                self._evolution_consumer = consumer  # 保存引用，供人格切换使用
                 self._evolution_mgr = EvolutionManager(
                     evolver=evolver,
                     consumer=consumer,
@@ -510,6 +581,10 @@ class InputMethodApp:
             lambda result, label: self._inject_and_store(result, label)
         )
         self._signal_relay.pet_state_changed.connect(self._on_pet_state_changed)
+        self._signal_relay.task_completed.connect(self._on_task_completed)
+        self._signal_relay.openhuman_started.connect(self._on_openhuman_started)
+        self._signal_relay.openhuman_progress.connect(self._on_openhuman_progress)
+        self._signal_relay.cli_status_ready.connect(self._on_cli_status_ready)
 
         # 初始化快捷键管理器并安装到 QApplication
         from inputmethod.hotkey.manager import HotkeyManager
@@ -524,19 +599,33 @@ class InputMethodApp:
         from inputmethod.ui.tray import TrayIcon
 
         # 桌宠
-        self._pet_window = PetWindow(pet_size=self._config.pet_size)
+        self._pet_window = PetWindow(
+            pet_size=self._config.pet_size,
+            persona_id=self._config.current_persona_id,
+        )
         self._pet_window.double_clicked.connect(self._on_pet_double_clicked)
+        self._pet_window.persona_changed.connect(self._on_persona_changed)
 
         # 候选栏
         self._candidate_bar = CandidateBar()
         self._candidate_bar.selected.connect(self._on_candidate_selected)
         self._candidate_bar.cancelled.connect(self._on_candidate_cancelled)
         self._candidate_bar.resubmitted.connect(self._on_candidate_resubmitted)
+        self._candidate_bar.dispatched.connect(self._on_candidate_dispatched)
+
+        # 桌宠头顶处理项叠加层（操作项点击 → 后显示转圈，完成变 ✓）
+        from inputmethod.ui.task_overlay import TaskOverlay
+        self._task_overlay = TaskOverlay()
+        self._task_overlay.result_clicked.connect(self._on_task_result_clicked)
+        self._pet_window.moved.connect(self._on_pet_moved)
 
         # CLI 终端
         self._cli_terminal = CLITerminal()
         self._cli_terminal.message_sent.connect(self._on_cli_message_sent)
         self._cli_terminal.fill_clicked.connect(self._on_cli_fill_clicked)
+
+        # 历史记录面板（懒加载）
+        self._history_panel = None
 
         # 系统托盘
         self._tray_icon = TrayIcon()
@@ -606,10 +695,82 @@ class InputMethodApp:
 
         try:
             self._stt_engine.start_recording()
+            # 启动实时转写（如果配置启用且引擎支持）
+            self._start_streaming_recognition()
         except Exception as e:
             logger.error("录音启动失败: %s", e)
             self._recording = False
             self._set_pet_state_safe("idle")
+
+    def _start_streaming_recognition(self):
+        """启动实时转写定时器（如果配置启用且 STT 引擎支持流式）。
+
+        在录音过程中定时调用 recognize_partial，将部分识别结果
+        显示在桌宠头顶的 task_overlay 上。
+        """
+        if not self._config.stt_streaming_enabled:
+            return
+        if self._stt_engine is None or not self._stt_engine.supports_streaming():
+            return
+        try:
+            from PyQt6.QtCore import QTimer
+            interval_ms = int(self._config.stt_streaming_interval * 1000)
+            self._stt_streaming_timer = QTimer(self)
+            self._stt_streaming_timer.timeout.connect(self._on_streaming_tick)
+            self._stt_streaming_timer.start(interval_ms)
+            # 添加 task_overlay 任务显示部分识别
+            self._stt_streaming_task_id = self._task_overlay.add_task("正在听…")
+            logger.info("实时转写已启用 (间隔 %.1fs)", self._config.stt_streaming_interval)
+        except Exception as e:
+            logger.warning("启动实时转写失败: %s", e)
+
+    def _on_streaming_tick(self):
+        """实时转写定时器回调：调用 recognize_partial 并更新 task_overlay。"""
+        if self._stt_engine is None or not self._recording:
+            return
+        try:
+            # 获取当前录音 buffer 快照
+            audio_buffer = self._stt_engine.get_recording_snapshot()
+            if len(audio_buffer) == 0:
+                return
+            # 在异步线程中做部分识别（避免阻塞 UI）
+            future = self._async_loop.run_coroutine(
+                self._do_partial_recognize(audio_buffer)
+            )
+            future.add_done_callback(self._on_partial_recognize_done)
+        except Exception as e:
+            logger.debug("实时转写 tick 异常: %s", e)
+
+    async def _do_partial_recognize(self, audio_buffer) -> str:
+        """在异步线程中执行部分识别（避免阻塞 Qt 事件循环）。"""
+        try:
+            return self._stt_engine.recognize_partial(audio_buffer)
+        except Exception as e:
+            logger.debug("部分识别异常: %s", e)
+            return ""
+
+    def _on_partial_recognize_done(self, future):
+        """部分识别完成回调：更新 task_overlay 显示。"""
+        try:
+            text = future.result()
+        except Exception:
+            return
+        if not text:
+            return
+        # 更新 task_overlay：移除旧任务，添加新任务
+        if self._stt_streaming_task_id is not None:
+            self._task_overlay.remove_task(self._stt_streaming_task_id)
+        display_text = f"正在听: {text[:60]}" if len(text) > 60 else f"正在听: {text}"
+        self._stt_streaming_task_id = self._task_overlay.add_task(display_text)
+
+    def _stop_streaming_recognition(self):
+        """停止实时转写定时器并清理 task_overlay。"""
+        if self._stt_streaming_timer is not None:
+            self._stt_streaming_timer.stop()
+            self._stt_streaming_timer = None
+        if self._stt_streaming_task_id is not None:
+            self._task_overlay.remove_task(self._stt_streaming_task_id)
+            self._stt_streaming_task_id = None
 
     def _on_voice_hotkey_up(self):
         """语音快捷键松开：停止录音并识别。"""
@@ -619,6 +780,9 @@ class InputMethodApp:
         self._set_pet_state_safe("thinking")
         logger.info("停止录音，开始识别...")
 
+        # 停止实时转写定时器
+        self._stop_streaming_recognition()
+
         try:
             self._stt_engine.stop_recording()
         except Exception as e:
@@ -627,13 +791,14 @@ class InputMethodApp:
             return
 
         # 根据模式选择处理流程
+        ctx = _StreamingContext()
         if self._voice_mode == "feedback":
-            future = self._async_loop.run_coroutine(self._process_feedback_streaming())
+            future = self._async_loop.run_coroutine(self._process_feedback_streaming(ctx))
         else:
-            future = self._async_loop.run_coroutine(self._process_voice_input_streaming())
-        future.add_done_callback(self._on_voice_process_done)
+            future = self._async_loop.run_coroutine(self._process_voice_input_streaming(ctx))
+        future.add_done_callback(lambda f, c=ctx: self._on_voice_process_done(f, c))
 
-    async def _process_voice_input_streaming(self):
+    async def _process_voice_input_streaming(self, ctx: _StreamingContext):
         """正常语音输入流式处理：STT → 显示原话 → 流式生成人格补正。
 
         流程：
@@ -657,11 +822,15 @@ class InputMethodApp:
 
         from inputmethod.agent.candidates import Candidate
 
+        # 设置当前流式上下文（供 _on_candidate_progress 的 __openhuman_start__ 携带）
+        ctx.original_text = text
+        self._current_streaming_ctx = ctx
+
         # 2. 立即显示原话候选（候选栏弹出）
         self._signal_relay.candidates_ready.emit(
             [Candidate(text=text, label="原话")]
         )
-        # 保存原话用于意见反馈
+        # 保存原话用于意见反馈（全局，供下次意见反馈读取）
         self._last_original_text = text
         self._last_correction = ""
 
@@ -679,12 +848,15 @@ class InputMethodApp:
                     on_progress=self._on_candidate_progress,
                 ):
                     accumulated += chunk
+                    ctx.correction = accumulated
                     self._signal_relay.candidate_updated.emit(accumulated)
             except Exception as e:
                 logger.error("流式人格补正生成失败: %s", e)
 
-            # 保存补正结果用于意见反馈
-            self._last_correction = accumulated.strip()
+            # 保存补正结果
+            correction = accumulated.strip()
+            ctx.correction = correction
+            self._last_correction = correction
 
             # 存储对话记录到 memory
             if self._last_correction and self._memory is not None:
@@ -701,7 +873,7 @@ class InputMethodApp:
 
         return None
 
-    async def _process_feedback_streaming(self):
+    async def _process_feedback_streaming(self, ctx: _StreamingContext):
         """意见反馈流式处理：STT 识别意见 → 清除其他候选 → 显示意见 → 重新生成补正。
 
         流程：
@@ -725,6 +897,11 @@ class InputMethodApp:
         logger.info("意见反馈: %s", feedback)
 
         from inputmethod.agent.candidates import Candidate
+
+        # 设置当前流式上下文
+        ctx.original_text = self._last_original_text
+        ctx.feedback = feedback
+        self._current_streaming_ctx = ctx
 
         # 2. 清除除原话外的所有候选
         self._signal_relay.clear_extra_candidates.emit()
@@ -751,12 +928,15 @@ class InputMethodApp:
                     on_progress=self._on_candidate_progress,
                 ):
                     accumulated += chunk
+                    ctx.correction = accumulated
                     self._signal_relay.candidate_updated.emit(accumulated)
             except Exception as e:
                 logger.error("流式人格补正生成失败: %s", e)
 
             # 更新补正结果
-            self._last_correction = accumulated.strip()
+            correction = accumulated.strip()
+            ctx.correction = correction
+            self._last_correction = correction
 
             # 存储意见反馈记录到 memory（包含原话和意见上下文）
             if self._last_correction and self._memory is not None:
@@ -785,8 +965,8 @@ class InputMethodApp:
                     correction=self._last_correction,
                     session_id=self._session_id,
                 )
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("记录意见反馈信号失败: %s", e)
 
             # 将意见反馈同步到 SharedBridge（供 OpenHuman 读取）
             try:
@@ -795,19 +975,44 @@ class InputMethodApp:
                 bridge.add_user_preference(
                     f"意见反馈: {feedback[:100]}（原话: {self._last_original_text[:50]}）"
                 )
-            except Exception:
-                pass
+            except Exception as e:
+                logger.warning("同步意见反馈到 SharedBridge 失败: %s", e)
 
         return None
 
-    def _on_voice_process_done(self, future):
-        """语音处理完成的回调（在异步线程中调用，恢复桌宠状态）。"""
+    def _on_voice_process_done(self, future, ctx: _StreamingContext):
+        """语音处理完成的回调（在异步线程中调用，恢复桌宠状态）。
+
+        使用 ctx 隔离的 task_id/correction，避免多流式并发时覆盖。
+        """
         try:
             future.result()
         except Exception as e:
             logger.error("语音处理异常: %s", e)
-        # 流式输出过程中桌宠保持 thinking 状态，完成后恢复 idle
-        self._signal_relay.pet_state_changed.emit("idle")
+
+        # 如果该流式唤起了 OpenHuman（ctx.task_id 不为 None），标记处理项完成
+        # 结果为人格补正文本（合并了 OpenHuman 结果）
+        if ctx.task_id is not None:
+            result = ctx.correction or "(无结果)"
+            logger.info(
+                "[OVERLAY] 流式完成，标记 task_completed item_id=%d result=%s",
+                ctx.task_id, result[:50],
+            )
+            self._signal_relay.task_completed.emit(ctx.task_id, result)
+            # 在 CLI 记录最终结果
+            self._signal_relay.openhuman_progress.emit(
+                "openhuman_done", f"[OpenHuman] 完成：{result}"
+            )
+        else:
+            # 该流式未唤起 OpenHuman。
+            # 仅当没有其他后台 OpenHuman 任务时才恢复 idle，
+            # 否则保持 thinking（其他任务还在跑）。
+            has_other_pending = self._task_overlay.has_pending()
+            if has_other_pending:
+                logger.info("[OVERLAY] 流式完成，无 task 但有其他后台任务，保持 thinking")
+            else:
+                logger.info("[OVERLAY] 流式完成，无 task 无后台任务，恢复 idle")
+                self._signal_relay.pet_state_changed.emit("idle")
 
     def _show_candidates(self, candidates):
         """在光标位置显示候选栏（接收 candidates_ready 信号）。"""
@@ -834,8 +1039,20 @@ class InputMethodApp:
 
         在 OpenHuman/LLM 工具执行期间被调用，进度文本通过 candidate_updated
         信号显示在占位候选上；当实际流式内容开始到达后会自动覆盖进度文本。
+
+        特殊文本 "__openhuman_start__" 表示 OpenHuman 被唤起，触发按钮切换
+        和桌宠头顶处理项添加。信号携带当前流式上下文，避免多流式并发时覆盖。
+
+        所有 OpenHuman 进度同时流式记录到 CLI 终端，方便用户双击桌宠查看。
         """
+        if text == "__openhuman_start__":
+            ctx = self._current_streaming_ctx
+            logger.info("[OVERLAY] 收到 __openhuman_start__ 信号，发出 openhuman_started ctx=%s", id(ctx))
+            self._signal_relay.openhuman_started.emit(ctx)
+            return
         self._signal_relay.candidate_updated.emit(text)
+        # OpenHuman 进度同时转发到 CLI（流式记录）
+        self._signal_relay.openhuman_progress.emit("候选栏", text)
 
     def _clear_extra_candidates(self):
         """清除除第一个候选外的所有候选（接收 clear_extra_candidates 信号）。"""
@@ -898,12 +1115,13 @@ class InputMethodApp:
             logger.warning("无原话上下文，无法重新提交意见")
             return
         # 异步处理重新提交的意见
+        ctx = _StreamingContext()
         future = self._async_loop.run_coroutine(
-            self._process_resubmitted_feedback(text)
+            self._process_resubmitted_feedback(ctx, text)
         )
-        future.add_done_callback(self._on_voice_process_done)
+        future.add_done_callback(lambda f, c=ctx: self._on_voice_process_done(f, c))
 
-    async def _process_resubmitted_feedback(self, feedback: str):
+    async def _process_resubmitted_feedback(self, ctx: _StreamingContext, feedback: str):
         """处理编辑后重新提交的意见（跳过 STT，直接生成补正）。
 
         流程类似 _process_feedback_streaming，但不需要 STT 识别：
@@ -913,6 +1131,11 @@ class InputMethodApp:
             4. 流式生成补正
         """
         from inputmethod.agent.candidates import Candidate
+
+        # 设置当前流式上下文
+        ctx.original_text = self._last_original_text
+        ctx.feedback = feedback
+        self._current_streaming_ctx = ctx
 
         # 1. 清除除原话外的所有候选
         self._signal_relay.clear_extra_candidates.emit()
@@ -939,12 +1162,15 @@ class InputMethodApp:
                     on_progress=self._on_candidate_progress,
                 ):
                     accumulated += chunk
+                    ctx.correction = accumulated
                     self._signal_relay.candidate_updated.emit(accumulated)
             except Exception as e:
                 logger.error("流式人格补正生成失败: %s", e)
 
             # 更新补正结果
-            self._last_correction = accumulated.strip()
+            correction = accumulated.strip()
+            ctx.correction = correction
+            self._last_correction = correction
 
             # 存储意见反馈记录到 memory
             if self._last_correction and self._memory is not None:
@@ -1013,6 +1239,162 @@ class InputMethodApp:
             self._signal_relay.op_result_ready.emit(result, "操作结果")
         self._signal_relay.pet_state_changed.emit("idle")
 
+    # ========== 桌宠头顶处理项叠加层（TaskOverlay） ==========
+
+    def _on_openhuman_started(self, ctx: _StreamingContext):
+        """OpenHuman 被唤起（UI 线程）：切换人格补正行 ✓→→，添加桌宠头顶处理项。
+
+        当 _try_agent_action 检测到需要 OpenHuman 时，通过 on_progress 回调
+        发出 "__openhuman_start__" 信号，携带当前流式上下文 ctx。用户此时可以：
+        - 等待 OpenHuman 完成，结果合并到人格补正（原有行为）
+        - 点击 → 关闭候选框，通过桌宠头顶处理项跟踪进度
+
+        task_id 写入 ctx，流式完成时 _on_voice_process_done 用 ctx.task_id 标记完成。
+        """
+        logger.info("[OVERLAY] _on_openhuman_started 触发 ctx=%s，切换按钮 + 添加处理项", id(ctx))
+        # 切换人格补正行按钮 ✓ → →
+        self._candidate_bar.set_last_item_dispatch_mode(True)
+        logger.info("[OVERLAY] set_last_item_dispatch_mode(True) 已调用")
+
+        # 在桌宠头顶添加处理项（转圈状态）
+        summary = (ctx.original_text or ctx.feedback or "OpenHuman 处理中")
+        if len(summary) > 14:
+            summary = summary[:14] + "…"
+        item_id = self._task_overlay.add_task(summary)
+        self._update_task_overlay_position()
+        # task_id 写入 ctx，_on_voice_process_done 用它标记完成
+        ctx.task_id = item_id
+        logger.info("[OVERLAY] 处理项已添加 item_id=%d summary=%s ctx=%s", item_id, summary[:30], id(ctx))
+
+        # 在 CLI 记录 OpenHuman 唤起（用户可双击桌宠查看）
+        if self._cli_terminal is not None:
+            feedback_text = ctx.feedback or ctx.original_text or ""
+            if feedback_text:
+                self._cli_terminal.append_message(
+                    "user", f"[候选栏→OpenHuman] {feedback_text}"
+                )
+            self._cli_terminal.update_last_progress(
+                "openhuman_progress", "[OpenHuman] 已唤起，正在处理…"
+            )
+
+    def _on_candidate_dispatched(self, text: str, label: str):
+        """操作项/人格补正行点击 → 按钮：关闭候选框，派发到后台处理。
+
+        两种场景：
+        1. OpenHuman 已唤起（当前流式 ctx 有 task_id）：人格补正行的 → 被点击，
+           候选框关闭，OpenHuman 继续在后台运行，处理项已在桌宠头顶显示。
+        2. 真正的操作项（is_op=True，当前 ctx 无 task_id）：执行 _execute_op，
+           在桌宠头顶添加新的处理项。
+        """
+        logger.info("候选项派发到后台: label=%s text=%s", label, text[:50])
+
+        ctx = self._current_streaming_ctx
+        if ctx is not None and ctx.task_id is not None:
+            # 场景 1：OpenHuman 已在后台运行，候选框已自动关闭，无需额外操作
+            # 桌宠保持 thinking 状态，处理项继续转圈
+            self._set_pet_state_safe("thinking")
+            return
+
+        # 场景 2：真正的操作项，异步执行 _execute_op
+        summary = text[:14] + "…" if len(text) > 14 else text
+        item_id = self._task_overlay.add_task(summary)
+        self._update_task_overlay_position()
+
+        future = self._async_loop.run_coroutine(self._execute_op(text))
+        future.add_done_callback(
+            lambda f, iid=item_id: self._on_op_done_with_overlay(f, iid)
+        )
+        self._set_pet_state_safe("thinking")
+
+    def _on_op_done_with_overlay(self, future, item_id: int):
+        """操作执行完成（overlay 模式）：通过信号中继在 UI 线程更新 TaskOverlay。"""
+        try:
+            result = future.result()
+        except Exception as e:
+            logger.error("操作执行失败: %s", e)
+            result = ""
+        self._signal_relay.task_completed.emit(item_id, result or "(无结果)")
+
+    def _on_task_completed(self, item_id: int, result: str):
+        """TaskOverlay 处理项完成回调（UI 线程）：转圈变 ✓。"""
+        self._task_overlay.complete_task(item_id, result)
+        # 没有处理中的项了，桌宠恢复 idle
+        if not self._task_overlay.has_pending():
+            self._set_pet_state_safe("idle")
+
+    def _on_task_result_clicked(self, item_id: int, result: str):
+        """点击桌宠头顶的 ✓ 项：移除处理项，恢复候选框显示结果。"""
+        self._task_overlay.remove_task(item_id)
+
+        # 在桌宠位置显示候选框，展示操作结果
+        from inputmethod.agent.candidates import Candidate
+        candidates = [Candidate(text=result, label="操作结果")]
+        pet_x = self._pet_window.x()
+        pet_y = self._pet_window.y()
+        self._candidate_bar.show_at(pet_x, pet_y - 20, candidates)
+
+    def _on_pet_moved(self):
+        """桌宠移动时更新 TaskOverlay 位置。"""
+        self._update_task_overlay_position()
+
+    def _on_openhuman_progress(self, source: str, text: str):
+        """OpenHuman 进度回调（UI 线程）：流式记录到 CLI 终端。
+
+        候选栏和 CLI 的 OpenHuman 调用进度都通过此方法记录到 CLI，
+        用户双击桌宠即可查看完整的 OpenHuman 交互过程。
+
+        显示策略：
+        - 工具调用/返回/审批等独立事件 → 追加新行（保留完整操作记录）
+        - 思考增量 → 累积到缓冲区，更新最后一行（避免只显示最后几个字符）
+        """
+        if self._cli_terminal is None:
+            return
+        # "openhuman_done" 标记最终结果，单独显示一行
+        if source == "openhuman_done":
+            self._oh_thinking_buffer = ""  # 重置思考缓冲区
+            self._oh_thinking_key = ""
+            self._cli_terminal.append_message("assistant", text)
+            return
+
+        source_tag = source if source != "候选栏" else ""
+        prefix = f"[OpenHuman·{source_tag}] " if source_tag else "[OpenHuman] "
+
+        # 独立事件追加新行（保留完整操作记录）
+        _APPEND_PREFIXES = ("调用工具:", "工具返回:", "工具完成:", "子Agent调用:", "等待审批:", "回复:")
+        if any(text.startswith(p) for p in _APPEND_PREFIXES):
+            self._oh_thinking_buffer = ""  # 重置思考缓冲区
+            self._oh_thinking_key = ""
+            self._cli_terminal.append_message("system", prefix + text)
+        elif "思考: " in text:
+            # 思考增量（主 Agent 或子 Agent）→ 累积到缓冲区
+            # 子 Agent 格式: "[agent_id#iteration] 思考: {delta}"
+            # 主 Agent 格式: "思考: {delta}"
+            idx = text.index("思考: ")
+            thinking_prefix = text[:idx]  # 子 Agent 前缀，如 "[tools_agent#9] "
+            delta = text[idx + len("思考: "):]
+            # 前缀变化（不同子 Agent 或不同迭代）时重置缓冲区
+            if thinking_prefix != self._oh_thinking_key:
+                self._oh_thinking_buffer = delta
+                self._oh_thinking_key = thinking_prefix
+            else:
+                self._oh_thinking_buffer += delta
+            # 截断显示，避免缓冲区过长
+            display = self._oh_thinking_buffer[-500:] if len(self._oh_thinking_buffer) > 500 else self._oh_thinking_buffer
+            self._cli_terminal.update_last_progress(
+                "openhuman_progress", prefix + thinking_prefix + "思考: " + display
+            )
+        else:
+            # 其他进度摘要 → 直接更新最后一行
+            self._cli_terminal.update_last_progress("openhuman_progress", prefix + text)
+
+    def _update_task_overlay_position(self):
+        """更新 TaskOverlay 位置，跟随桌宠。"""
+        self._task_overlay.anchor_to(
+            self._pet_window.x(),
+            self._pet_window.y(),
+            self._pet_window._pet_size,
+        )
+
     # ========== 快速唤起 ==========
 
     def _on_quick_hotkey(self):
@@ -1037,15 +1419,20 @@ class InputMethodApp:
 
         # 在异步线程中流式生成候选
         self._set_pet_state_safe("thinking")
-        future = self._async_loop.run_coroutine(self._generate_from_text_streaming(text))
-        future.add_done_callback(self._on_voice_process_done)
+        ctx = _StreamingContext()
+        future = self._async_loop.run_coroutine(self._generate_from_text_streaming(ctx, text))
+        future.add_done_callback(lambda f, c=ctx: self._on_voice_process_done(f, c))
 
-    async def _generate_from_text_streaming(self, text: str):
+    async def _generate_from_text_streaming(self, ctx: _StreamingContext, text: str):
         """从文本流式生成候选（跳过 STT）。
 
         与语音输入流式流程一致：先显示原话，再流式生成人格补正。
         """
         from inputmethod.agent.candidates import Candidate
+
+        # 设置当前流式上下文
+        ctx.original_text = text
+        self._current_streaming_ctx = ctx
 
         # 1. 立即显示原话候选
         self._signal_relay.candidates_ready.emit(
@@ -1068,15 +1455,44 @@ class InputMethodApp:
                     on_progress=self._on_candidate_progress,
                 ):
                     accumulated += chunk
+                    ctx.correction = accumulated
                     self._signal_relay.candidate_updated.emit(accumulated)
             except Exception as e:
                 logger.error("流式人格补正生成失败: %s", e)
 
-            self._last_correction = accumulated.strip()
+            correction = accumulated.strip()
+            ctx.correction = correction
+            self._last_correction = correction
 
         return None
 
     # ========== CLI 终端 ==========
+
+    def _on_persona_changed(self, persona_id: str):
+        """人格切换回调：更新候选生成器和进化消费者的当前人格。"""
+        logger.info("切换人格: %s", persona_id)
+        # 更新候选生成器
+        if self._candidate_gen is not None:
+            try:
+                self._candidate_gen.switch_persona(persona_id)
+            except Exception as e:
+                logger.warning("候选生成器切换人格失败: %s", e)
+        # 更新进化消费者
+        if self._evolution_consumer is not None:
+            try:
+                self._evolution_consumer.set_persona(persona_id)
+            except Exception as e:
+                logger.warning("进化消费者切换人格失败: %s", e)
+        # 在 CLI 终端显示切换提示
+        if self._cli_terminal is not None and self._cli_terminal.isVisible():
+            try:
+                info = self._config.get_persona_info(persona_id)
+                self._cli_terminal.append_message(
+                    "system",
+                    f"已切换到「{info.get('name', persona_id)}」人格。",
+                )
+            except Exception:
+                pass
 
     def _on_pet_double_clicked(self):
         """双击桌宠：打开/关闭 CLI 终端。"""
@@ -1087,19 +1503,15 @@ class InputMethodApp:
             # 首次打开时显示 OpenHuman 连接状态
             if not getattr(self, "_cli_status_shown", False):
                 if self._openhuman is not None:
-                    try:
-                        version = self._async_loop.run_coroutine(
-                            self._openhuman.get_version()
-                        ).result(timeout=5)
-                        self._cli_terminal.append_message(
-                            "system",
-                            f"已接入 OpenHuman Agent (v{version})，可直接对话与执行操作。",
-                        )
-                    except Exception:
-                        self._cli_terminal.append_message(
-                            "system",
-                            "已接入 OpenHuman Agent，可直接对话与执行操作。",
-                        )
+                    # 先显示通用消息，再异步获取版本号（避免阻塞 UI 线程）
+                    self._cli_terminal.append_message(
+                        "system",
+                        "已接入 OpenHuman Agent，可直接对话与执行操作。",
+                    )
+                    future = self._async_loop.run_coroutine(
+                        self._openhuman.get_version()
+                    )
+                    future.add_done_callback(self._on_version_fetched)
                 else:
                     self._cli_terminal.append_message(
                         "system",
@@ -1111,9 +1523,30 @@ class InputMethodApp:
             self._cli_terminal.raise_()
             self._cli_terminal.activateWindow()
 
+    def _on_version_fetched(self, future):
+        """异步获取 OpenHuman 版本号完成（运行在异步线程）。"""
+        try:
+            version = future.result()
+            if version:
+                self._signal_relay.cli_status_ready.emit(
+                    f"OpenHuman Agent 版本: v{version}"
+                )
+        except Exception:
+            pass  # 获取版本失败不影响使用
+
+    def _on_cli_status_ready(self, text: str):
+        """CLI 初始状态文本就绪（UI 线程）：追加到终端。"""
+        if self._cli_terminal and self._cli_terminal.isVisible():
+            self._cli_terminal.append_message("system", text)
+
     def _on_cli_message_sent(self, text: str):
         """CLI 终端发送消息。"""
         self._set_pet_state_safe("thinking")
+        # 立即显示进度占位，后续 on_progress 会流式更新
+        if self._cli_terminal is not None:
+            self._cli_terminal.update_last_progress(
+                "openhuman_progress", "[OpenHuman·CLI] 正在处理…"
+            )
 
         future = self._async_loop.run_coroutine(self._process_cli_message(text))
         future.add_done_callback(self._on_cli_reply_done)
@@ -1131,6 +1564,192 @@ class InputMethodApp:
             logger.info("CLI 线程已重置: %s", self._cli_thread_id)
             return "已开始新对话（会话历史已清除）。"
 
+        # /privacy 命令：切换隐私模式（不写入 memory 和信号日志）
+        stripped = text.strip().lower()
+        if stripped in ("/privacy", "/privacy on", "/privacy 1", "隐私模式", "临时对话"):
+            self._set_privacy_mode(True)
+            return "已启用隐私模式（临时对话）：本次会话不写入 memory 和信号日志。"
+        if stripped in ("/privacy off", "/privacy 0", "退出隐私", "关闭隐私"):
+            self._set_privacy_mode(False)
+            return "已关闭隐私模式：恢复正常记录。"
+        if stripped in ("/privacy status", "/privacy?"):
+            from evomap.pipeline.signal_logger import is_privacy_mode
+            return f"隐私模式当前状态: {'启用（不记录）' if is_privacy_mode() else '关闭（正常记录）'}"
+
+        # /help 命令：列出可用命令
+        if stripped in ("/help", "/?", "帮助"):
+            return (
+                "可用命令：\n"
+                "  /new, /reset, 新对话 — 开始新对话\n"
+                "  /privacy [on|off|status] — 切换/查询隐私模式（临时对话不记录）\n"
+                "  /persona [list|market|upload|install|<名称>] — 人格管理\n"
+                "    /persona <名称>         切换人格（如 猫娘、商务助手）\n"
+                "    /persona list           列出本地人格\n"
+                "    /persona market <关键词> 搜索 Hub 人格市场\n"
+                "    /persona upload <id>    上传人格到 Hub\n"
+                "    /persona install <aid>  从 Hub 安装人格\n"
+                "  /dialect <方言> — 切换 STT 方言（mandarin/cantonese/sichuan/shanghai/minnan/hakka）\n"
+                "  /llm [list|switch <provider>] — LLM provider 管理（openai/deepseek/qwen/ollama/...）\n"
+                "  /history — 打开历史记录面板（对话/信号/进化产物）\n"
+                "  /export [json|markdown] [all|memory|signals|genes] — 导出数据\n"
+                "  /help — 显示此帮助"
+            )
+
+        # /persona 命令：切换人格 + 人格市场子命令
+        if stripped == "/persona" or stripped.startswith("/persona "):
+            args = stripped[len("/persona"):].strip().split(maxsplit=1)
+            sub = args[0] if args else ""
+            sub_args = args[1] if len(args) > 1 else ""
+
+            if sub in ("", "list"):
+                # /persona 或 /persona list — 列出本地人格
+                personas = self._config.list_personas()
+                lines = [f"本地人格（{len(personas)} 个）:"]
+                for pid, pname in personas:
+                    mark = " *" if pid == self._config.current_persona_id else ""
+                    lines.append(f"  - {pid}: {pname}{mark}")
+                lines.append("")
+                lines.append("子命令: /persona <名称> 切换 | /persona market <关键词> 搜索市场 | /persona upload <id> 上传 | /persona install <asset_id> 安装")
+                return "\n".join(lines)
+
+            if sub == "market":
+                # /persona market [query] — 搜索 Hub 人格市场
+                query = sub_args.strip()
+                from inputmethod.agent.evomap_hub import search_persona_genes
+                try:
+                    personas = await search_persona_genes(query, timeout=15.0)
+                except Exception as e:
+                    return f"搜索人格市场失败: {e}"
+                if not personas:
+                    return f"未找到匹配的人格（query={query or '空'}）。可能未配置 EvoMap 凭证或网络不通。"
+                lines = [f"Hub 人格市场（{len(personas)} 个，query={query or '热门'}）:"]
+                for p in personas:
+                    lines.append(
+                        f"  - asset_id={p['asset_id']}"
+                        f" name={p['name']}"
+                        f" author={p['author'][:20]}"
+                        f" conf={p.get('confidence', 0):.2f}"
+                    )
+                    if p.get("style_hint"):
+                        lines.append(f"      style: {p['style_hint'][:80]}")
+                lines.append("")
+                lines.append("使用 /persona install <asset_id> 安装")
+                return "\n".join(lines)
+
+            if sub == "upload":
+                # /persona upload <id> — 上传指定人格到 Hub
+                persona_id = sub_args.strip()
+                if not persona_id:
+                    return "用法: /persona upload <人格 ID>（先用 /persona list 查看）"
+                try:
+                    info = self._config.get_persona_info(persona_id)
+                except Exception:
+                    return f"未找到人格: {persona_id}"
+                from inputmethod.agent.evomap_hub import upload_persona_gene
+                try:
+                    result = await upload_persona_gene(
+                        persona_id=persona_id,
+                        name=info.get("name", persona_id),
+                        style_hint=info.get("style_hint", ""),
+                    )
+                except Exception as e:
+                    return f"上传失败: {e}"
+                if result is None:
+                    return f"上传失败：可能未配置 EvoMap 凭证（~/.evomap/node_id 和 node_secret）"
+                return f"人格已上传: {info.get('name', persona_id)} → asset_id={result.get('asset_id')}"
+
+            if sub == "install":
+                # /persona install <asset_id> — 从 Hub 下载并安装
+                asset_id = sub_args.strip()
+                if not asset_id:
+                    return "用法: /persona install <asset_id>（先用 /persona market 查找）"
+                from inputmethod.agent.evomap_hub import install_persona_gene
+                try:
+                    local_id = await install_persona_gene(
+                        asset_id=asset_id,
+                        config=self._config,
+                    )
+                except Exception as e:
+                    return f"安装失败: {e}"
+                if local_id is None:
+                    return f"安装失败：无法拉取或解析人格 Gene（asset_id={asset_id}）"
+                info = self._config.get_persona_info(local_id)
+                return f"已安装人格: {info.get('name', local_id)}（id={local_id}）。使用 /persona {info.get('name', local_id)} 切换。"
+
+            # 默认：当作人格名称切换
+            return self._switch_persona_by_name(sub if sub else sub_args)
+
+        # /dialect 命令：切换方言（立即异步重建 STT 引擎）
+        if stripped.startswith("/dialect "):
+            dialect = stripped[len("/dialect "):].strip()
+            valid = {"mandarin", "cantonese", "sichuan", "shanghai", "minnan", "hakka"}
+            if dialect not in valid:
+                return f"无效方言: {dialect}。支持: {', '.join(sorted(valid))}"
+            if self._recording:
+                return "正在录音，无法切换方言，请先停止录音"
+            os.environ["STT_DIALECT"] = dialect
+            # 释放旧引擎并异步重建，避免 _stt_engine 长时间为 None
+            self._stt_engine = None
+            self._async_loop.run_coroutine(self._rebuild_stt_engine())
+            return f"已切换方言为: {dialect}（正在重建 STT 引擎，请稍候）"
+
+        # /llm 命令：LLM provider 管理
+        if stripped == "/llm" or stripped.startswith("/llm "):
+            args = stripped[len("/llm"):].strip().split(maxsplit=1)
+            sub = args[0] if args else ""
+            sub_args = args[1] if len(args) > 1 else ""
+
+            if sub in ("", "list"):
+                providers = self._config.list_llm_providers()
+                current = self._config.llm_provider
+                lines = [f"LLM Provider（当前: {current}）:"]
+                for pid, label in providers:
+                    mark = " *" if pid == current else ""
+                    lines.append(f"  - {pid}: {label}{mark}")
+                lines.append("")
+                lines.append(f"当前 base_url: {self._config.llm_base_url}")
+                lines.append(f"当前 model:    {self._config.llm_model}")
+                lines.append("")
+                lines.append("切换: /llm switch <provider>  例如 /llm switch deepseek")
+                return "\n".join(lines)
+
+            if sub == "switch":
+                provider = sub_args.strip().lower()
+                if not provider:
+                    return "用法: /llm switch <provider>（先用 /llm list 查看）"
+                if not self._config.switch_llm_provider(provider):
+                    return f"未知 provider: {provider}。使用 /llm list 查看"
+                return (
+                    f"已切换 LLM provider 为: {provider}\n"
+                    f"  base_url: {self._config.llm_base_url}\n"
+                    f"  model:    {self._config.llm_model}\n"
+                    f"注意：需要重启输入法生效（新 provider 的 API Key 必须在 .env 中配置）"
+                )
+
+            return "用法: /llm [list|switch <provider>]"
+
+        # /export 命令：导出数据
+        if stripped.startswith("/export"):
+            parts = stripped.split()
+            fmt = "json"
+            data_type = "all"
+            if len(parts) >= 2:
+                if parts[1] in ("json", "markdown", "md"):
+                    fmt = "markdown" if parts[1] == "md" else parts[1]
+                else:
+                    data_type = parts[1]
+            if len(parts) >= 3:
+                if parts[2] in ("json", "markdown", "md"):
+                    fmt = "markdown" if parts[2] == "md" else parts[2]
+                else:
+                    data_type = parts[2]
+            return await self._export_data(fmt=fmt, data_type=data_type)
+
+        # /history 命令：打开历史记录面板
+        if stripped in ("/history", "/hist", "历史", "历史记录"):
+            self._show_history_panel()
+            return "已打开历史记录面板（对话/信号/进化产物三标签页）。"
+
         # OpenHuman 不可用时给出明确提示（不回退到 LLM）
         if self._openhuman is None:
             logger.warning("OpenHuman 不可用，CLI 无法处理消息")
@@ -1147,11 +1766,16 @@ class InputMethodApp:
 
         try:
             logger.info("路由到 OpenHuman Agent（直接响应，无超时限制）")
+            # CLI 自身的 OpenHuman 调用也流式显示进度
+            def _cli_on_progress(progress_text: str) -> None:
+                self._signal_relay.openhuman_progress.emit("CLI", progress_text)
+
             reply = await self._openhuman.send_message(
                 thread_id=self._cli_thread_id,
                 content=message_to_send,
                 agent_id=self._config.openhuman_agent_id or None,
-                timeout=3600.0,  # 1 小时，实际不限制
+                timeout=86400.0,  # 24 小时（实质不限制）
+                on_progress=_cli_on_progress,
             )
         except Exception as e:
             logger.warning("OpenHuman Agent 调用失败: %s", e)
@@ -1203,6 +1827,89 @@ class InputMethodApp:
 
         return reply
 
+    def _set_privacy_mode(self, enabled: bool) -> None:
+        """切换隐私模式（同步设置 config 和 signal_logger）。"""
+        try:
+            self._config.set_privacy_mode(enabled)
+        except Exception:
+            pass
+        try:
+            from evomap.pipeline.signal_logger import set_privacy_mode
+            set_privacy_mode(enabled)
+        except Exception:
+            pass
+        logger.info("隐私模式已切换: %s", "启用" if enabled else "关闭")
+
+    def _switch_persona_by_name(self, name: str) -> str:
+        """通过人格名称切换人格（CLI /persona 命令调用）。
+
+        匹配顺序：精确 ID → 精确名称 → 名称包含（不区分大小写）。
+        """
+        name = name.strip()
+        if not name:
+            return "用法: /persona <人格名称>（如 猫娘、商务助手）"
+        if self._candidate_gen is None:
+            return "候选生成器尚未初始化，请稍后再试"
+        try:
+            personas = self._config.list_personas()
+            # 1. 精确 ID 匹配
+            for pid, pname in personas:
+                if pid.lower() == name.lower():
+                    self._candidate_gen.switch_persona(pid)
+                    return f"已切换人格: {pname}（id={pid}）"
+            # 2. 精确名称匹配
+            for pid, pname in personas:
+                if pname == name:
+                    self._candidate_gen.switch_persona(pid)
+                    return f"已切换人格: {pname}（id={pid}）"
+            # 3. 名称包含匹配
+            for pid, pname in personas:
+                if name in pname or pname in name:
+                    self._candidate_gen.switch_persona(pid)
+                    return f"已切换人格: {pname}（id={pid}）"
+            return f"未找到人格: {name}。可用: {', '.join(p[1] for p in personas)}"
+        except Exception as e:
+            return f"切换人格失败: {e}"
+
+    async def _export_data(self, fmt: str = "json", data_type: str = "all") -> str:
+        """导出 memory/信号/进化产物数据。
+
+        Args:
+            fmt: 输出格式 (json/markdown)。
+            data_type: 数据类型 (all/memory/signals/genes)。
+
+        Returns:
+            导出结果描述（含导出文件路径）。
+        """
+        try:
+            from inputmethod.tools.data_exporter import export_all
+            output_path = export_all(
+                fmt=fmt,
+                data_type=data_type,
+                memory_path=self._config.memory_storage_path,
+            )
+            return f"已导出数据（{data_type}, {fmt}）到: {output_path}"
+        except Exception as e:
+            logger.exception("导出数据失败: %s", e)
+            return f"导出失败: {e}"
+
+    def _show_history_panel(self) -> None:
+        """打开历史记录面板（对话/信号/进化产物三标签页）。"""
+        try:
+            from inputmethod.ui.history_panel import HistoryPanel
+            if self._history_panel is None:
+                self._history_panel = HistoryPanel(
+                    memory_path=self._config.memory_storage_path,
+                    parent=None,  # 独立窗口
+                )
+            else:
+                self._history_panel.refresh()
+            self._history_panel.show()
+            self._history_panel.raise_()
+            self._history_panel.activateWindow()
+        except Exception as e:
+            logger.exception("打开历史面板失败: %s", e)
+
     def _should_use_openhuman(self, text: str) -> bool:
         """智能路由：判断消息是否需要 OpenHuman 工具调用。
 
@@ -1224,7 +1931,7 @@ class InputMethodApp:
         try:
             from pathlib import Path
             import json
-            kw_path = Path("data/memory/route_keywords.json")
+            kw_path = Path(self._config.memory_storage_path) / "route_keywords.json"
             if kw_path.exists():
                 with open(kw_path, "r", encoding="utf-8") as f:
                     kw_config = json.load(f)
@@ -1286,7 +1993,7 @@ class InputMethodApp:
         from pathlib import Path
 
         try:
-            log_dir = Path("data/memory")
+            log_dir = Path(self._config.memory_storage_path)
             log_dir.mkdir(parents=True, exist_ok=True)
             log_path = log_dir / "route_log.jsonl"
 
@@ -1436,7 +2143,9 @@ class InputMethodApp:
     def _show_cli_reply(self, reply: str):
         """在 CLI 终端显示回复。"""
         self._cli_terminal.append_message("assistant", reply)
-        self._set_pet_state_safe("idle")
+        # 仅当没有后台 OpenHuman 处理项时才恢复 idle
+        if not self._task_overlay.has_pending():
+            self._set_pet_state_safe("idle")
 
     def _on_cli_fill_clicked(self):
         """CLI 填入按钮：将最后一条回复注入焦点窗口。"""
